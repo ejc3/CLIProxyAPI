@@ -58,6 +58,11 @@ func (rt *bedrockIntegrationTransport) RoundTripperFor(auth *coreauth.Auth) http
 // Every subscription out: the request goes through the real Claude executor to Bedrock, signed with SigV4, the
 // model under Bedrock's prefix, and no API key or OAuth token on it.
 func TestBedrockBackupEndToEnd(t *testing.T) {
+	t.Run("an SDK call goes to Bedrock", func(t *testing.T) { bedrockEndToEnd(t, "claude-cli/2.1.332 (external, sdk-cli)", true) })
+	t.Run("interactive Claude Code does not", func(t *testing.T) { bedrockEndToEnd(t, "claude-cli/2.1.332 (external, cli)", false) })
+}
+
+func bedrockEndToEnd(t *testing.T, userAgent string, wantBedrock bool) {
 	credentialsList := make([]BackendCredential, 0, 2)
 	for index := 1; index <= 2; index++ {
 		opts := writeSyntheticBackendCredential(t, canonicalTestTempDir(t), "selected.json", map[string]any{
@@ -91,15 +96,24 @@ func TestBedrockBackupEndToEnd(t *testing.T) {
 
 	request := httptest.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(`{"model":"claude-synthetic","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`))
 	request.Header.Set("X-Claude-Code-Session-Id", integrationClaudeSession)
+	request.Header.Set("User-Agent", userAgent)
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Anthropic-Version", "2023-06-01")
 	request = request.WithContext(coreexecutor.WithNativeClaudeProtocolHeaders(request.Context(), request.Header))
 	response := httptest.NewRecorder()
 	backend.Handler().ServeHTTP(response, request)
+	if !wantBedrock {
+		transport.mu.Lock()
+		defer transport.mu.Unlock()
+		if response.Code != http.StatusTooManyRequests || len(transport.bedrock) != 0 {
+			t.Fatalf("interactive Claude Code: status=%d, %d requests to Bedrock", response.Code, len(transport.bedrock))
+		}
+		return
+	}
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "from Bedrock") {
 		sel := backend.seriesSelector
 		sel.mu.Lock()
-		t.Logf("exhausted=%v usable=%q state=%s models=%v", sel.subscriptionsExhaustedLocked(), sel.usableBackupsLocked("claude-synthetic"), sel.backupStateLocked(), sel.backupStates[bedrockID].models)
+		t.Logf("exhausted=%v usable=%q state=%s models=%v", sel.subscriptionsExhaustedLocked(), sel.usableBackupsLocked("claude-synthetic", false), sel.backupStateLocked(), sel.backupStates[bedrockID].models)
 		sel.mu.Unlock()
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}

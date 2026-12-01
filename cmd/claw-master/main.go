@@ -271,8 +271,8 @@ func run(args []string) (int, error) {
 	case "serve":
 		flags.Var(&nextProfiles, "next-profile", "additional inference profile for quota-aware subscription rotation")
 		flags.StringVar(&backupAPIKeySource, "backup-api-key", "", "final-backup API key file path or env:VARIABLE")
-		flags.StringVar(&creditKeysSource, "credit-api-keys", "", `API keys with monthly credits, used once every subscription is out, soonest renewal first: a JSON file or env:VARIABLE holding [{"name":"a","key":"sk-ant-...","renews_day":15}]`)
-		flags.StringVar(&bedrockRegion, "bedrock-region", "", "after the credit keys, use Claude in Amazon Bedrock (bedrock-mantle) in this region, with the instance's AWS credentials")
+		flags.StringVar(&creditKeysSource, "credit-api-keys", "", `API keys with monthly credits, for inference calls (SDK and API callers, claude -p; never interactive Claude Code) once every subscription is out, soonest renewal first: a JSON file or env:VARIABLE holding [{"name":"a","key":"sk-ant-...","renews_day":15}]`)
+		flags.StringVar(&bedrockRegion, "bedrock-region", "", "after the credit keys, send inference calls (never interactive Claude Code) to Claude in Amazon Bedrock (bedrock-mantle) in this region, with the instance's AWS credentials")
 		flags.Var(&modelMap, "map", "exact model mapping INCOMING:TARGET (repeatable)")
 		flags.StringVar(&listen, "listen", "", "private ADDRESS:PORT to serve client boxes on")
 		flags.StringVar(&stateDir, "state-dir", "", "private directory holding the server's CA")

@@ -278,3 +278,39 @@ func TestTheBedrockModelListMakesRoomForNewModels(t *testing.T) {
 		t.Fatalf("queued %d, models %d", len(selector.modelChecks), len(state.models))
 	}
 }
+
+func TestInteractiveClaudeCodeIsToldApartByItsEntrypoint(t *testing.T) {
+	for ua, want := range map[string]bool{
+		"claude-cli/2.1.332 (external, cli)":           true,
+		"claude-cli/2.1.332 (external, claude-vscode)": true,
+		"claude-cli/2.1.332 (external, sdk-cli)":       false,
+		"claude-cli/2.1.332 (external, sdk-ts)":        false,
+		"claude-cli/2.1.332 (external, sdk-py, x)":     false,
+		"Anthropic/Python 0.70.0":                      false,
+		"":                                             false,
+	} {
+		if got := interactiveClaudeCode(http.Header{"User-Agent": {ua}}); got != want {
+			t.Fatalf("%q: %v, want %v", ua, got, want)
+		}
+	}
+}
+
+// Interactive Claude Code never goes to the credit keys or Bedrock: only the paid key. An SDK or API caller does.
+func TestCreditsAndBedrockAreForInferenceCallsOnly(t *testing.T) {
+	selector, auths := backupTiersTestSelector(t)
+	selector.setBackupModel("bedrock", "claude-test", true, "test")
+	withAgent := func(session, ua string) coreexecutor.Options {
+		opts := backendAPIBackupTestOptions(session, false)
+		opts.Headers.Set("User-Agent", ua)
+		return opts
+	}
+	requireBackendAPIBackupPick(t, selector, withAgent("cc", "claude-cli/2.1.332 (external, cli)"), auths, "api-backup")
+	requireBackendAPIBackupPick(t, selector, withAgent("sdk", "claude-cli/2.1.332 (external, sdk-cli)"), auths, "credit-soon")
+	requireBackendAPIBackupPick(t, selector, withAgent("api", "Anthropic/Python 0.70.0"), auths, "credit-soon")
+	selector.setBackupHealth("api-backup", false, "credit balance too low")
+	auth, err := selector.Pick(withBackendAttempt(t.Context()), "mixed", backendAuthSelectionModel, withAgent("cc2", "claude-cli/2.1.332 (external, cli)"), auths)
+	var refusal *backendRefusalError
+	if auth != nil || !errors.As(err, &refusal) || refusal.kind != backendRefusalQuota {
+		t.Fatalf("Pick() = %#v, %v; interactive Claude Code must wait, not use credits or Bedrock", auth, err)
+	}
+}

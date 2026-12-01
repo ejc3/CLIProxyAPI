@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -57,6 +58,21 @@ type BackendBackup struct {
 }
 
 func (b BackendBackup) bedrock() bool { return b.BedrockRegion != "" }
+
+// inferenceOnly: the credit keys and Bedrock take inference calls only, never interactive Claude Code
+// (interactiveClaudeCode). API credits cover the API, the Agent SDK and `claude -p`, not Claude Code; Claude Code keeps
+// the subscriptions and the paid key.
+func (b BackendBackup) inferenceOnly() bool { return b.RenewsDay > 0 || b.bedrock() }
+
+// claudeCodeEntrypoint reads the entrypoint from Claude Code's User-Agent, "claude-cli/2.1.332 (external, cli)".
+var claudeCodeEntrypoint = regexp.MustCompile(`^claude-cli/\S+ \(external, ([^,)]+)`)
+
+// interactiveClaudeCode: the request comes from Claude Code as a person uses it (entrypoint cli, an IDE, the desktop
+// app), not from an SDK running it (sdk-ts, sdk-py, sdk-cli for `claude -p`) or any other API caller.
+func interactiveClaudeCode(headers http.Header) bool {
+	match := claudeCodeEntrypoint.FindStringSubmatch(headers.Get("User-Agent"))
+	return match != nil && !strings.HasPrefix(strings.TrimSpace(match[1]), "sdk-")
+}
 
 // backendBackups checks the configured backups and adds the paid key last. Names are unique (they label logs and
 // metrics), keys are HTTP credentials, and there is at most one Bedrock backup.
@@ -234,14 +250,15 @@ func (s *backendSeriesSelector) backupOrderLocked(now time.Time) []string {
 	return order
 }
 
-// usableBackupsLocked are the backups in order that can take a request for model. Bedrock takes only a model it
+// usableBackupsLocked are the backups in order that can take a request for model; for interactive Claude Code only
+// those that are not inferenceOnly. Bedrock takes only a model it
 // was checked to serve; a model not checked yet is queued for a check and skipped this once.
-func (s *backendSeriesSelector) usableBackupsLocked(model string) []string {
+func (s *backendSeriesSelector) usableBackupsLocked(model string, claudeCode bool) []string {
 	key := backendBlockedModelKey(model)
 	var usable []string
 	for _, id := range s.backupOrderLocked(s.now()) {
 		state := s.backupLocked(id)
-		if state.unavailable {
+		if state.unavailable || claudeCode && state.inferenceOnly() {
 			continue
 		}
 		if state.bedrock() {

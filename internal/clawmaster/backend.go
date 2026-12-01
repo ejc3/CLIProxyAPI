@@ -860,7 +860,7 @@ func (s *backendSeriesSelector) pick(ctx context.Context, provider, model string
 		// The first that the core will also hand the request to: one it has cooled down (a 429 or a 5xx) is
 		// passed over for the next, not allowed to block the rest.
 		var lastErr error
-		for _, id := range s.usableBackupsLocked(availabilityModel) {
+		for _, id := range s.usableBackupsLocked(availabilityModel, interactiveClaudeCode(opts.Headers)) {
 			picked, bound, err := s.pickBackupLocked(ctx, id, model, opts, auths, sessionID)
 			if err == nil || bound {
 				// A failure to record the conversation's route is not the backup's: it is not retried elsewhere.
