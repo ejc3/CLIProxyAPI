@@ -24,7 +24,7 @@ func TestExhaustedPoolSkipsABackupThatCannotPay(t *testing.T) {
 	exhaustByAnthropic(selector, "subscription-b", reset.Add(time.Hour))
 	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("funded", false), auths, "api-backup")
 
-	selector.setBackupHealth(false, "credit balance too low")
+	selector.setBackupHealth("api-backup", false, "credit balance too low")
 	ctx := withBackendAttempt(t.Context())
 	auth, err := selector.Pick(ctx, "mixed", backendAuthSelectionModel, backendAPIBackupTestOptions("unfunded", false), auths)
 	var refusal *backendRefusalError
@@ -32,7 +32,7 @@ func TestExhaustedPoolSkipsABackupThatCannotPay(t *testing.T) {
 		t.Fatalf("Pick() = %#v, %v; want the weekly-limit refusal, not the backup", auth, err)
 	}
 
-	selector.setBackupHealth(true, "a token count was answered")
+	selector.setBackupHealth("api-backup", true, "a token count was answered")
 	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("funded-again", false), auths, "api-backup")
 }
 
@@ -108,7 +108,7 @@ func TestBackupChecksRunAtStartAndOnTicks(t *testing.T) {
 	answers := []struct{ available, conclusive bool }{{false, true}, {false, false}, {true, true}}
 	ticks := make(chan time.Time)
 	ctx, cancel := context.WithCancel(t.Context())
-	done := startBackupCreditChecks(ctx, selector, func(context.Context) (bool, bool, string) {
+	done := startBackupCreditChecks(ctx, selector, "api-backup", func(context.Context) (bool, bool, string) {
 		a := answers[min(int(calls.Load()), len(answers)-1)]
 		calls.Add(1)
 		return a.available, a.conclusive, "test"
@@ -147,7 +147,7 @@ func TestTheLauncherTurnsTheBackupCheckOn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(src), "BackupAPIKey: opts.BackupAPIKey, CheckBackupCredit: true") {
+	if !strings.Contains(string(src), "BackupAPIKey: opts.BackupAPIKey, Backups: opts.Backups, CheckBackupCredit: true") {
 		t.Fatal("the launcher does not turn the backup credit check on")
 	}
 }

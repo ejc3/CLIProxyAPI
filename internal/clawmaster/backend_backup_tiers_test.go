@@ -1,0 +1,184 @@
+package clawmaster
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"testing"
+	"time"
+
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
+)
+
+// Two credit keys (renewing on the 20th and the 5th), Bedrock, then the paid key; now is 2026-10-03.
+func backupTiersTestSelector(t *testing.T) (*backendSeriesSelector, []*coreauth.Auth) {
+	t.Helper()
+	selector, _, reset := backendAPIBackupTestSelector(t)
+	backups, err := backendBackups([]BackendBackup{
+		{Name: "late", APIKey: "sk-ant-late", RenewsDay: 20},
+		{Name: "bedrock", BedrockRegion: "us-east-1"},
+		{Name: "soon", APIKey: "sk-ant-soon", RenewsDay: 5},
+	}, "sk-ant-paid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selector.backupIDs = []string{"credit-late", "bedrock", "credit-soon", "api-backup"}
+	selector.backupStates = map[string]*backupState{}
+	for i, id := range selector.backupIDs {
+		selector.backupStates[id] = &backupState{BackendBackup: backups[i]}
+	}
+	selector.modelChecks = make(chan string, 4)
+	exhaustByAnthropic(selector, "subscription-a", reset)
+	exhaustByAnthropic(selector, "subscription-b", reset.Add(time.Hour))
+	auths := []*coreauth.Auth{backendSeriesTestAuth("subscription-a", "claude"), backendSeriesTestAuth("subscription-b", "claude")}
+	for _, id := range selector.backupIDs {
+		auths = append(auths, backendSeriesTestAuth(id, "claude"))
+	}
+	return selector, auths
+}
+
+// Every subscription out: the credits that renew first are spent first, then the other credits, then Bedrock for a
+// model it serves, then the paid key.
+func TestBackupsGoCreditsBySoonestRenewalThenBedrockThenPaid(t *testing.T) {
+	selector, auths := backupTiersTestSelector(t)
+	selector.setBackupModel("bedrock", "claude-test", true, "test")
+	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("one", false), auths, "credit-soon")
+	selector.setBackupHealth("credit-soon", false, "credit balance too low")
+	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("two", false), auths, "credit-late")
+	selector.noteBackupUpstream("credit-late", &backendUpstreamError{status: 400, body: []byte(creditRefusal)})
+	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("three", false), auths, "bedrock")
+	selector.setBackupHealth("bedrock", false, "Bedrock refused the AWS credentials")
+	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("four", false), auths, "api-backup")
+	selector.setBackupHealth("api-backup", false, "credit balance too low")
+	auth, err := selector.Pick(withBackendAttempt(t.Context()), "mixed", backendAuthSelectionModel, backendAPIBackupTestOptions("five", false), auths)
+	var refusal *backendRefusalError
+	if auth != nil || !errors.As(err, &refusal) || refusal.kind != backendRefusalQuota {
+		t.Fatalf("Pick() = %#v, %v; want the weekly-limit refusal once every backup is out", auth, err)
+	}
+	selector.mu.Lock()
+	state := selector.backupStateLocked()
+	selector.mu.Unlock()
+	if want := "api-soon=unavailable,api-late=unavailable,bedrock=unavailable,api-backup=unavailable"; state != want {
+		t.Fatalf("backup state %q, want %q", state, want)
+	}
+}
+
+// Bedrock takes only a model it was checked to serve. A model not checked yet is queued for a check and skipped
+// this once; one it does not serve goes on to the paid key.
+func TestBedrockTakesOnlyModelsItServes(t *testing.T) {
+	selector, auths := backupTiersTestSelector(t)
+	for _, id := range []string{"credit-soon", "credit-late"} {
+		selector.setBackupHealth(id, false, "credit balance too low")
+	}
+	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("unknown", false), auths, "api-backup")
+	select {
+	case model := <-selector.modelChecks:
+		if model != "claude-test" {
+			t.Fatalf("queued %q for a check", model)
+		}
+	default:
+		t.Fatal("a model Bedrock was not checked for was not queued")
+	}
+	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("still-unknown", false), auths, "api-backup")
+	if len(selector.modelChecks) != 0 {
+		t.Fatal("a model already queued was queued again")
+	}
+	selector.setBackupModel("bedrock", "claude-test", false, "Bedrock does not serve this model")
+	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("not-served", false), auths, "api-backup")
+	selector.setBackupModel("bedrock", "claude-test", true, "a token count was answered")
+	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("served", false), auths, "bedrock")
+}
+
+// A conversation on a backup moves to the next one when its backup runs out, and back to a subscription as soon as
+// one is usable.
+func TestAConversationMovesBetweenBackupsAndBack(t *testing.T) {
+	selector, auths := backupTiersTestSelector(t)
+	opts := backendAPIBackupTestOptions("moving", false)
+	requireBackendAPIBackupPick(t, selector, opts, auths, "credit-soon")
+	selector.setBackupHealth("credit-soon", false, "credit balance too low")
+	requireBackendAPIBackupPick(t, selector, opts, auths, "credit-late")
+	selector.mu.Lock()
+	reason := selector.switchReasonLocked("credit-soon", "credit-late")
+	selector.mu.Unlock()
+	if reason != "backup_unavailable" {
+		t.Fatalf("switch reason %q", reason)
+	}
+	liftRejection(selector, "subscription-a")
+	requireBackendAPIBackupPick(t, selector, opts, auths, "subscription-a")
+}
+
+func TestNextRenewal(t *testing.T) {
+	at := func(s string) time.Time {
+		v, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	for _, c := range []struct {
+		now  string
+		day  int
+		want string
+	}{
+		{"2026-10-03T12:00:00Z", 5, "2026-10-05T00:00:00Z"},
+		{"2026-10-05T00:00:00Z", 5, "2026-11-05T00:00:00Z"},
+		{"2026-10-20T08:00:00Z", 5, "2026-11-05T00:00:00Z"},
+		{"2027-02-10T00:00:00Z", 31, "2027-02-28T00:00:00Z"},
+		{"2026-12-31T01:00:00Z", 31, "2027-01-31T00:00:00Z"},
+	} {
+		if got := nextRenewal(at(c.now), c.day); !got.Equal(at(c.want)) {
+			t.Fatalf("nextRenewal(%s, %d) = %s, want %s", c.now, c.day, got, c.want)
+		}
+	}
+}
+
+func TestBackendBackupsRefusesBadConfigurations(t *testing.T) {
+	for name, backups := range map[string][]BackendBackup{
+		"no name":         {{APIKey: "sk-a"}},
+		"same name":       {{Name: "a", APIKey: "sk-a"}, {Name: "a", APIKey: "sk-b"}},
+		"same key":        {{Name: "a", APIKey: "sk-a"}, {Name: "b", APIKey: "sk-a"}},
+		"no key":          {{Name: "a"}},
+		"bad key":         {{Name: "a", APIKey: "sk a"}},
+		"bad day":         {{Name: "a", APIKey: "sk-a", RenewsDay: 32}},
+		"bad region":      {{Name: "b", BedrockRegion: "us-east-1.evil.example/"}},
+		"two Bedrocks":    {{Name: "b", BedrockRegion: "us-east-1"}, {Name: "c", BedrockRegion: "us-west-2"}},
+		"Bedrock and key": {{Name: "b", BedrockRegion: "us-east-1", APIKey: "sk-a"}},
+		"paid key reused": {{Name: "a", APIKey: "sk-paid"}},
+	} {
+		if _, err := backendBackups(backups, "sk-paid"); err == nil {
+			t.Fatalf("%s: accepted", name)
+		}
+	}
+	got, err := backendBackups([]BackendBackup{{Name: "a", APIKey: "sk-a", RenewsDay: 3}, {Name: "bedrock", BedrockRegion: "us-east-1"}}, "sk-paid")
+	if err != nil || len(got) != 3 || got[2].Name != "backup" || got[2].APIKey != "sk-paid" {
+		t.Fatalf("backendBackups = %+v, %v", got, err)
+	}
+}
+
+// Only the Bedrock auth's requests go through bedrockTransport.
+func TestBedrockExecutorSignsOnlyItsOwnAuth(t *testing.T) {
+	var decorated []string
+	inner := &decoratorProbe{seen: &decorated}
+	ex := withBedrockBackup(inner, "bedrock", "us-east-1", staticAWS{})
+	for _, id := range []string{"subscription-a", "bedrock"} {
+		_, _ = ex.Execute(context.Background(), &coreauth.Auth{ID: id}, coreexecutor.Request{}, coreexecutor.Options{})
+	}
+	if len(decorated) != 1 || decorated[0] != "bedrock" {
+		t.Fatalf("decorated %v, want only bedrock", decorated)
+	}
+}
+
+type decoratorProbe struct {
+	coreauth.ProviderExecutor
+	seen *[]string
+}
+
+func (p *decoratorProbe) Execute(ctx context.Context, auth *coreauth.Auth, _ coreexecutor.Request, _ coreexecutor.Options) (coreexecutor.Response, error) {
+	client := httptransport.Decorate(ctx, &http.Client{})
+	if _, ok := client.Transport.(*bedrockTransport); ok {
+		*p.seen = append(*p.seen, auth.ID)
+	}
+	return coreexecutor.Response{}, nil
+}

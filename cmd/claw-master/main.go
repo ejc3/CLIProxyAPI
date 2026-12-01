@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -132,6 +134,63 @@ func readBackupAPIKeyEnv(envName string, explicit bool) (string, string, error) 
 	return key, envName, nil
 }
 
+// creditAPIKey is one entry of --credit-api-keys.
+type creditAPIKey struct {
+	Name      string `json:"name"`
+	Key       string `json:"key"`
+	RenewsDay int    `json:"renews_day"`
+}
+
+// readCreditAPIKeys reads --credit-api-keys: a JSON list of {"name","key","renews_day"} from a file or env:VARIABLE.
+func readCreditAPIKeys(source string) ([]clawmaster.BackendBackup, error) {
+	if strings.TrimSpace(source) == "" {
+		return nil, nil
+	}
+	var data []byte
+	if envName, ok := strings.CutPrefix(source, "env:"); ok {
+		if err := clawmaster.ValidateBackupAPIKeyEnv(envName); err != nil {
+			return nil, err
+		}
+		data = []byte(os.Getenv(envName))
+		if strings.TrimSpace(string(data)) == "" {
+			return nil, errors.New("the credit API keys environment variable must be set and nonempty")
+		}
+	} else {
+		file, err := openWithoutBlocking(strings.TrimPrefix(source, "file:"))
+		if err != nil {
+			return nil, errors.New("cannot read the credit API keys file")
+		}
+		defer func() { _ = file.Close() }()
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() || info.Size() > backupAPIKeyByteLimit {
+			return nil, errors.New("the credit API keys file must be a bounded regular file")
+		}
+		if data, err = io.ReadAll(io.LimitReader(file, backupAPIKeyByteLimit+1)); err != nil {
+			return nil, errors.New("cannot read the credit API keys file")
+		}
+	}
+	if len(data) > backupAPIKeyByteLimit {
+		return nil, errors.New("the credit API keys exceed their size limit")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var keys []creditAPIKey
+	if err := decoder.Decode(&keys); err != nil {
+		return nil, errors.New(`credit API keys must be JSON: [{"name":"a","key":"sk-ant-...","renews_day":15}]`)
+	}
+	backups := make([]clawmaster.BackendBackup, 0, len(keys))
+	for _, k := range keys {
+		if err := validateBackupAPIKey(strings.TrimSpace(k.Key)); err != nil {
+			return nil, err
+		}
+		if k.RenewsDay < 1 || k.RenewsDay > 31 {
+			return nil, errors.New("each credit API key needs renews_day, the day of the month its credits renew (1-31)")
+		}
+		backups = append(backups, clawmaster.BackendBackup{Name: k.Name, APIKey: strings.TrimSpace(k.Key), RenewsDay: k.RenewsDay})
+	}
+	return backups, nil
+}
+
 func main() {
 	// Upstream SDK diagnostics can contain credential paths, response bodies, or OAuth state.
 	// The launcher emits only its own fixed, sanitized errors; interactive OAuth URLs/codes are
@@ -184,6 +243,7 @@ func run(args []string) (int, error) {
 	var diagnostics bool
 	var nextProfiles stringListFlag
 	var backupAPIKeySource string
+	var creditKeysSource, bedrockRegion string
 	var modelMap modelMapFlag
 	var listen, stateDir, openLoopback string
 	var balanced bool
@@ -211,6 +271,8 @@ func run(args []string) (int, error) {
 	case "serve":
 		flags.Var(&nextProfiles, "next-profile", "additional inference profile for quota-aware subscription rotation")
 		flags.StringVar(&backupAPIKeySource, "backup-api-key", "", "final-backup API key file path or env:VARIABLE")
+		flags.StringVar(&creditKeysSource, "credit-api-keys", "", `API keys with monthly credits, used once every subscription is out, soonest renewal first: a JSON file or env:VARIABLE holding [{"name":"a","key":"sk-ant-...","renews_day":15}]`)
+		flags.StringVar(&bedrockRegion, "bedrock-region", "", "after the credit keys, use Claude in Amazon Bedrock (bedrock-mantle) in this region, with the instance's AWS credentials")
 		flags.Var(&modelMap, "map", "exact model mapping INCOMING:TARGET (repeatable)")
 		flags.StringVar(&listen, "listen", "", "private ADDRESS:PORT to serve client boxes on")
 		flags.StringVar(&stateDir, "state-dir", "", "private directory holding the server's CA")
@@ -322,6 +384,13 @@ func run(args []string) (int, error) {
 		seenProfiles[profileName] = struct{}{}
 	}
 	if command == "serve" {
+		backups, err := readCreditAPIKeys(creditKeysSource)
+		if err != nil {
+			return 2, err
+		}
+		if region := strings.TrimSpace(bedrockRegion); region != "" {
+			backups = append(backups, clawmaster.BackendBackup{Name: "bedrock", BedrockRegion: region})
+		}
 		profiles, locks, err := openRunProfiles(profileNames)
 		if err != nil {
 			return 1, err
@@ -330,7 +399,7 @@ func run(args []string) (int, error) {
 		// A server that could not start must exit non-zero, or a service manager would call it a
 		// success and never restart it.
 		if err := clawmaster.Serve(ctx, profiles, clawmaster.ServeOptions{
-			LaunchOptions: clawmaster.LaunchOptions{BackupAPIKey: backupAPIKey, BackupAPIKeyEnv: consumedKeyEnv, ModelMap: modelMap},
+			LaunchOptions: clawmaster.LaunchOptions{BackupAPIKey: backupAPIKey, BackupAPIKeyEnv: consumedKeyEnv, Backups: backups, ModelMap: modelMap},
 			Listen:        listen, StateDir: stateDir, OpenLoopback: openLoopback, Out: os.Stderr, SnapshotInterval: quotaLogInterval,
 			Balanced: balanced, DrainTimeout: drainTimeout,
 		}); err != nil {

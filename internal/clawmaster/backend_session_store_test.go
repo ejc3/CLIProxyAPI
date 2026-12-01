@@ -34,12 +34,12 @@ func backendPersistedSelector(t *testing.T, credentials []BackendCredential, aut
 	selector := &backendSeriesSelector{provider: "claude"}
 	for _, auth := range auths {
 		if auth.AuthKind() == coreauth.AuthKindAPIKey {
-			selector.backupAuthID = auth.ID
+			selector.backupIDs = []string{auth.ID}
 		} else {
 			selector.authIDs = append(selector.authIDs, auth.ID)
 		}
 	}
-	routes, err := newBackendSessionStore(credentials, auths, selector.backupAuthID, key)
+	routes, err := newBackendSessionStore(credentials, auths, backupOriginsFor(selector.backupIDs, key))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -487,4 +487,12 @@ func TestBackendNativeSingletonRecordsOriginWithoutQuotaPollingAndPoolResumes(t 
 		auths = append(auths, auth)
 	}
 	requireBackendAPIBackupPick(t, pool.seriesSelector, backendAPIBackupTestOptions("singleton-to-pool", true), auths, pool.authIDs[1])
+}
+
+func backupOriginsFor(ids []string, key string) map[string]string {
+	origins := make(map[string]string, len(ids))
+	for _, id := range ids {
+		origins[id] = "api:" + backendSessionHash(key)
+	}
+	return origins
 }

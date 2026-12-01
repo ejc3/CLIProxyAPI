@@ -210,7 +210,7 @@ func (w *profileReserveWatch) check() {
 // profileReserveLocked is the reserve configured for a subscription (none for the API-key backup, which
 // is never reserved, and for a profile with no name).
 func (s *backendSeriesSelector) profileReserveLocked(authID string) ProfileReserve {
-	if authID == "" || authID == s.backupAuthID {
+	if authID == "" || s.isBackup(authID) {
 		return ProfileReserve{}
 	}
 	name := s.names[authID]
@@ -341,7 +341,7 @@ func (s *backendSeriesSelector) noteLastResortUse(sessionID string, picked *core
 		return
 	}
 	s.initializeLocked()
-	if picked.ID == s.backupAuthID || !s.lastResortLocked(picked.ID) {
+	if s.isBackup(picked.ID) || !s.lastResortLocked(picked.ID) {
 		clear(s.lastResortInUse)
 		return
 	}

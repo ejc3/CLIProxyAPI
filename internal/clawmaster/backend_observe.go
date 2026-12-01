@@ -59,8 +59,8 @@ func (s *backendSeriesSelector) profileNameLocked(authID string) string {
 	if authID == "" {
 		return "none"
 	}
-	if authID == s.backupAuthID && authID != "" {
-		return "api-backup"
+	if s.isBackup(authID) {
+		return s.backupNameLocked(authID)
 	}
 	if name := s.names[authID]; name != "" {
 		return name
@@ -154,7 +154,7 @@ func (s *backendSeriesSelector) noteSelection(sessionID, model string, picked *c
 	}
 	name := s.profileNameLocked(picked.ID)
 	stats.picks[name]++
-	isBackup := picked.ID == s.backupAuthID && s.backupAuthID != ""
+	isBackup := s.isBackup(picked.ID)
 	if isBackup {
 		stats.backup++
 	}
@@ -177,10 +177,12 @@ func (s *backendSeriesSelector) noteBoundLocked(sessionID, previousID string, ha
 
 func (s *backendSeriesSelector) switchReasonLocked(fromID, toID string) string {
 	switch {
-	case s.backupAuthID != "" && toID == s.backupAuthID:
+	case s.isBackup(toID) && !s.isBackup(fromID):
 		return "subscriptions_exhausted"
-	case s.backupAuthID != "" && fromID == s.backupAuthID:
+	case s.isBackup(fromID) && !s.isBackup(toID):
 		return "subscription_capacity_returned"
+	case s.isBackup(fromID) && s.isBackup(toID):
+		return "backup_unavailable"
 	case s.quotaBlockedLocked(fromID):
 		// A confirmed quota rejection may move the conversation. When the poll agrees the week
 		// is used up, say so; otherwise it was another limit (the five-hour window, say).

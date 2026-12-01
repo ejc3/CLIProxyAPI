@@ -25,18 +25,15 @@ type backendSessionRoute struct {
 // never written verbatim. Files are read through after cache eviction, without
 // a TTL that could turn a resumed opaque payload into a different account.
 type backendSessionStore struct {
-	dirs         []string
-	backupAuthID string
-	backupOrigin string
-	authOrigins  map[string]string
-	writeRoute   func(string, string, []byte) error
+	dirs []string
+	// backupOrigins: each backup's origin, by auth id ("api:" and the hash of its key, or of "bedrock:<region>").
+	backupOrigins map[string]string
+	authOrigins   map[string]string
+	writeRoute    func(string, string, []byte) error
 }
 
-func newBackendSessionStore(credentials []BackendCredential, auths []*coreauth.Auth, backupAuthID, backupAPIKey string) (*backendSessionStore, error) {
-	store := &backendSessionStore{backupAuthID: backupAuthID, authOrigins: make(map[string]string)}
-	if backupAuthID != "" {
-		store.backupOrigin = "api:" + backendSessionHash(backupAPIKey)
-	}
+func newBackendSessionStore(credentials []BackendCredential, auths []*coreauth.Auth, backupOrigins map[string]string) (*backendSessionStore, error) {
+	store := &backendSessionStore{backupOrigins: backupOrigins, authOrigins: make(map[string]string)}
 	for _, auth := range auths {
 		if auth != nil {
 			store.authOrigins[auth.ID] = store.origin(auth)
@@ -64,8 +61,8 @@ func (s *backendSessionStore) origin(auth *coreauth.Auth) string {
 	if auth == nil {
 		return ""
 	}
-	if auth.ID == s.backupAuthID {
-		return s.backupOrigin
+	if origin, ok := s.backupOrigins[auth.ID]; ok {
+		return origin
 	}
 	if account := helps.ClaudeCredentialAccountUUID(auth); account != "" {
 		return "oauth:" + backendSessionHash(auth.Provider+"\x00"+account)

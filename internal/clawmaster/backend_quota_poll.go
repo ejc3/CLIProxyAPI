@@ -108,7 +108,7 @@ func (s *backendSeriesSelector) usagePollDue(authID string) bool {
 
 // observeFiveHourQuota records an account's polled five-hour window for the gauges and the log.
 func (s *backendSeriesSelector) observeFiveHourQuota(authID string, quota ClaudeFiveHourQuota) {
-	if strings.TrimSpace(authID) == "" || authID == s.backupAuthID {
+	if strings.TrimSpace(authID) == "" || s.isBackup(authID) {
 		return
 	}
 	s.mu.Lock()
@@ -130,7 +130,7 @@ func (s *backendSeriesSelector) observeFiveHourQuota(authID string, quota Claude
 // observeFiveHourLimit records whether an account's latest usage poll, one that read its week, had
 // a five-hour window (limited) or plainly had none (a plan without a five-hour limit).
 func (s *backendSeriesSelector) observeFiveHourLimit(authID string, limited bool) {
-	if strings.TrimSpace(authID) == "" || authID == s.backupAuthID {
+	if strings.TrimSpace(authID) == "" || s.isBackup(authID) {
 		return
 	}
 	s.mu.Lock()
@@ -160,7 +160,7 @@ type polledResetGrants struct {
 
 // observeResetGrants records the limit resets a poll says an account has banked.
 func (s *backendSeriesSelector) observeResetGrants(authID string, grants ClaudeResetGrants) {
-	if strings.TrimSpace(authID) == "" || authID == s.backupAuthID {
+	if strings.TrimSpace(authID) == "" || s.isBackup(authID) {
 		return
 	}
 	s.mu.Lock()
@@ -177,7 +177,7 @@ func (s *backendSeriesSelector) observeResetGrants(authID string, grants ClaudeR
 // logResetGrants logs what Anthropic said of an account's limit resets when it differs from what was last
 // logged for it, so the exported counts can be checked against the block they came from.
 func (s *backendSeriesSelector) logResetGrants(authID, block string) {
-	if block == "" || strings.TrimSpace(authID) == "" || authID == s.backupAuthID {
+	if block == "" || strings.TrimSpace(authID) == "" || s.isBackup(authID) {
 		return
 	}
 	s.mu.Lock()
@@ -237,7 +237,7 @@ func (s *backendSeriesSelector) observePolledQuota(authID string, quota backendW
 // observePolledQuotaLifting is observePolledQuota, also reporting whether it lifted a weekly hold
 // (liftResetWeeklyHoldLocked), so the caller clears the core's cooldown for the same rejection.
 func (s *backendSeriesSelector) observePolledQuotaLifting(authID string, quota backendWeeklyQuota, revision uint64) (applied, lifted bool) {
-	if strings.TrimSpace(authID) == "" || authID == s.backupAuthID || !quota.known {
+	if strings.TrimSpace(authID) == "" || s.isBackup(authID) || !quota.known {
 		return false, false
 	}
 	s.mu.Lock()
