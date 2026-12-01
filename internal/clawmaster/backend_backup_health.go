@@ -283,6 +283,32 @@ func (s *backendSeriesSelector) queueModelCheckLocked(state *backupState, model 
 	}
 }
 
+// backupHealthy: the backup's last conclusive check found it usable.
+func (s *backendSeriesSelector) backupHealthy(authID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.backupLocked(authID)
+	return state != nil && state.checked && !state.unavailable
+}
+
+// backupModelNames are defaults followed by every other model recorded for the backup.
+func (s *backendSeriesSelector) backupModelNames(authID string, defaults []string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	names := append([]string(nil), defaults...)
+	if state := s.backupLocked(authID); state != nil {
+		others := make([]string, 0, len(state.models))
+		for name := range state.models {
+			if !slicesContains(defaults, name) {
+				others = append(others, name)
+			}
+		}
+		sort.Strings(others)
+		names = append(names, others...)
+	}
+	return names
+}
+
 // setBackupModel records whether Bedrock serves model.
 func (s *backendSeriesSelector) setBackupModel(authID, model string, served bool, why string) {
 	s.mu.Lock()

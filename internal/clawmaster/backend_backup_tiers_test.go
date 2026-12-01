@@ -226,8 +226,8 @@ func TestABedrockRefusalForOneModelIsThatModelOnly(t *testing.T) {
 	selector.mu.Lock()
 	defer selector.mu.Unlock()
 	state := selector.backupLocked("bedrock")
-	if served, known := state.models["claude-opus-4-8"]; state.unavailable || !state.models["claude-opus-5-5"] || known || served {
-		t.Fatalf("unavailable=%v models=%v", state.unavailable, state.models)
+	if served, known := state.models["claude-opus-4-8"]; state.unavailable || !state.models["claude-opus-5-5"] || !known || served {
+		t.Fatalf("unavailable=%v models=%v; want opus-4-8 recorded not served", state.unavailable, state.models)
 	}
 }
 
@@ -263,7 +263,7 @@ func TestACredentialFailureDuringASweepLeavesModelsUnknown(t *testing.T) {
 	}
 }
 
-// Once full of names that are not served, the oldest of those are forgotten so a new model can still be checked.
+// Once full, the names that are not served (and not defaults) are forgotten so a new model can still be checked.
 func TestTheBedrockModelListMakesRoomForNewModels(t *testing.T) {
 	selector, _ := backupTiersTestSelector(t)
 	for i := 0; i < bedrockMaxModels; i++ {

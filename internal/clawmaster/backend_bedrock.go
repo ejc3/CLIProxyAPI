@@ -518,29 +518,36 @@ func startBedrockChecks(ctx context.Context, s *backendSeriesSelector, authID st
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		known := append([]string(nil), bedrockCheckModels...)
-		// Health comes from the first model alone; another model refused (Bedrock can deny access per model) is
-		// that model not served, not Bedrock out.
+		health := bedrockCheckModels[0]
+		// Health comes from the first model alone. For another model, served or not comes from its own answer (200
+		// or 404); a 401/403 counts as not served only while the first model is answered (Bedrock can deny access
+		// per model). While the credentials themselves are refused the model stays unknown, so the next request for
+		// it queues another check.
 		run := func(model string) {
 			served, reachable, conclusive, why := check(ctx, model)
 			if !conclusive || ctx.Err() != nil {
 				s.setBackupModelInconclusive(authID, model)
 				return
 			}
-			if model == known[0] {
+			if model == health {
 				s.setBackupHealth(authID, reachable, why)
 			}
-			// Served or not is read only from a per-model answer (200 or 404). A refusal of the credentials says
-			// nothing of the model: it stays unknown, so the next request for it queues another check.
-			if reachable {
+			switch {
+			case reachable:
 				s.setBackupModel(authID, model, served, why)
-			} else {
+			case model != health && s.backupHealthy(authID):
+				s.setBackupModel(authID, model, false, why)
+			default:
 				s.setBackupModelInconclusive(authID, model)
 			}
 		}
-		for _, model := range known {
-			run(model)
+		// The defaults, then every model a request named that is still kept (queueModelCheckLocked bounds them).
+		sweep := func() {
+			for _, model := range s.backupModelNames(authID, bedrockCheckModels) {
+				run(model)
+			}
 		}
+		sweep()
 		if ticks == nil {
 			ticks = jitteredTicks(ctx, backendBackupCheckInterval, backendPollJitterFraction)
 		}
@@ -550,10 +557,6 @@ func startBedrockChecks(ctx context.Context, s *backendSeriesSelector, authID st
 			case <-ctx.Done():
 				return
 			case model := <-queue:
-				// Models a request named are kept for the hourly sweep, up to bedrockMaxModels.
-				if !slicesContains(known, model) && len(known) < bedrockMaxModels {
-					known = append(known, model)
-				}
 				run(model)
 			case _, open := <-ticks:
 				if !open {
@@ -561,12 +564,10 @@ func startBedrockChecks(ctx context.Context, s *backendSeriesSelector, authID st
 				}
 				if time.Since(lastAll) >= bedrockModelRecheck {
 					lastAll = time.Now()
-					for _, model := range known {
-						run(model)
-					}
+					sweep()
 					continue
 				}
-				run(known[0])
+				run(health)
 			}
 		}
 	}()
