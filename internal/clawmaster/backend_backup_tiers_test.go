@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -312,5 +313,20 @@ func TestCreditsAndBedrockAreForInferenceCallsOnly(t *testing.T) {
 	var refusal *backendRefusalError
 	if auth != nil || !errors.As(err, &refusal) || refusal.kind != backendRefusalQuota {
 		t.Fatalf("Pick() = %#v, %v; interactive Claude Code must wait, not use credits or Bedrock", auth, err)
+	}
+}
+
+// A conversation that began headless on a credit key and carries state bound to it is refused when continued
+// interactively, not served from the credits.
+func TestInteractiveClaudeCodeNeverContinuesOnCredits(t *testing.T) {
+	selector, auths := backupTiersTestSelector(t)
+	headless := backendAPIBackupTestOptions("resumed", false)
+	headless.Headers.Set("User-Agent", "claude-cli/2.1.332 (external, sdk-cli)")
+	requireBackendAPIBackupPick(t, selector, headless, auths, "credit-soon")
+	interactive := backendAPIBackupTestOptions("resumed", true)
+	interactive.Headers.Set("User-Agent", "claude-cli/2.1.332 (external, cli)")
+	auth, err := selector.Pick(withBackendAttempt(t.Context()), "mixed", backendAuthSelectionModel, interactive, auths)
+	if auth != nil || err == nil || !strings.Contains(err.Error(), "inference calls only") {
+		t.Fatalf("Pick() = %#v, %v; want a refusal", auth, err)
 	}
 }

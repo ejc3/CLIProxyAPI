@@ -913,6 +913,11 @@ func (s *backendSeriesSelector) pick(ctx context.Context, provider, model string
 				}
 				return picked, err
 			}
+			// Interactive Claude Code never continues on a credit key or Bedrock, even a conversation that began
+			// there headless and carries state bound to it: that state cannot move, so the request is refused.
+			if state := s.backupLocked(boundID); state != nil && state.inferenceOnly() && interactiveClaudeCode(opts.Headers) {
+				return nil, backendRefuse(backendRefusalUnavailable, "this conversation is on "+s.backupDescriptionLocked(boundID)+", which serves inference calls only, not interactive Claude Code; start a new conversation")
+			}
 			if bound := backendSeriesAuthByID(auths, s.provider, boundID); bound != nil {
 				// A self-contained request leaves a subscription past its last-resort reserve as soon as a
 				// better-ranked one is usable; opaque state stays while the subscription can serve it.

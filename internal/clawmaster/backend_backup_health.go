@@ -68,7 +68,11 @@ func (b BackendBackup) inferenceOnly() bool { return b.RenewsDay > 0 || b.bedroc
 var claudeCodeEntrypoint = regexp.MustCompile(`^claude-cli/\S+ \(external, ([^,)]+)`)
 
 // interactiveClaudeCode: the request comes from Claude Code as a person uses it (entrypoint cli, an IDE, the desktop
-// app), not from an SDK running it (sdk-ts, sdk-py, sdk-cli for `claude -p`) or any other API caller.
+// app), not from an SDK running it (sdk-ts, sdk-py, sdk-cli for `claude -p`) or any other API caller. Claude Code's
+// other headless entrypoints (claude-code-github-action, mcp, remote) count as Claude Code too: the credits' terms
+// count the GitHub Action as Claude Code usage. Limits: the entrypoint is what the client says. An interactive claude
+// started inside an SDK run inherits its sdk-* entrypoint, and a caller that sends no Claude Code User-Agent counts
+// as inference.
 func interactiveClaudeCode(headers http.Header) bool {
 	match := claudeCodeEntrypoint.FindStringSubmatch(headers.Get("User-Agent"))
 	return match != nil && !strings.HasPrefix(strings.TrimSpace(match[1]), "sdk-")
