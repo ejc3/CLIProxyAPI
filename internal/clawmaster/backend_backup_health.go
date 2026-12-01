@@ -234,10 +234,11 @@ func (s *backendSeriesSelector) backupOrderLocked(now time.Time) []string {
 	return order
 }
 
-// usableBackupLocked is the first backup in order that can take a request for model, "" when none can. Bedrock
-// takes only a model it was checked to serve; a model not checked yet is queued for a check and skipped this once.
-func (s *backendSeriesSelector) usableBackupLocked(model string) string {
+// usableBackupsLocked are the backups in order that can take a request for model. Bedrock takes only a model it
+// was checked to serve; a model not checked yet is queued for a check and skipped this once.
+func (s *backendSeriesSelector) usableBackupsLocked(model string) []string {
 	key := backendBlockedModelKey(model)
+	var usable []string
 	for _, id := range s.backupOrderLocked(s.now()) {
 		state := s.backupLocked(id)
 		if state.unavailable {
@@ -252,13 +253,13 @@ func (s *backendSeriesSelector) usableBackupLocked(model string) string {
 				continue
 			}
 		}
-		return id
+		usable = append(usable, id)
 	}
-	return ""
+	return usable
 }
 
 func (s *backendSeriesSelector) queueModelCheckLocked(state *backupState, model string) {
-	if model == "" || s.modelChecks == nil || state.probing[model] {
+	if model == "" || s.modelChecks == nil || state.probing[model] || len(state.models) >= bedrockMaxModels {
 		return
 	}
 	select {

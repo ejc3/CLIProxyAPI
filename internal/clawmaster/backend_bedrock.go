@@ -2,6 +2,7 @@ package clawmaster
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -169,23 +170,59 @@ func (t *bedrockTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 		if err != nil || resp.StatusCode != http.StatusBadRequest {
 			return resp, err
 		}
-		answer, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		_ = resp.Body.Close()
-		resp.Body = io.NopCloser(bytes.NewReader(answer))
+		answer := peekAnswer(resp)
+		refused := refusedBetas(resp.StatusCode, answer)
+		t.refused.learn(refused)
 		switch {
-		case !resentBetas && t.refused.learn(refusedBetas(resp.StatusCode, answer)):
+		// Decided by what this request sent, not by what is new to the shared set: concurrent requests refused for
+		// the same beta each resend.
+		case !resentBetas && sentAny(out, refused):
+			_ = resp.Body.Close()
 			resentBetas = true
 		case !resentThinking && bedrockSignatureRefusal(answer):
 			stripped, changed := withoutThinkingBlocks(body)
 			if !changed {
 				return resp, nil
 			}
+			_ = resp.Body.Close()
 			body, resentThinking = stripped, true
 			lg().Info("Bedrock refused a thinking block's signature: sending the request again without earlier thinking")
 		default:
 			return resp, nil
 		}
 	}
+}
+
+// peekAnswer reads the start of a refusal to match it, decoded when it came gzipped, and leaves the response's
+// body whole for the caller (what was read, then the rest).
+func peekAnswer(resp *http.Response) []byte {
+	head, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	rest := resp.Body
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(head), rest), rest}
+	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+		if zr, err := gzip.NewReader(bytes.NewReader(head)); err == nil {
+			decoded, _ := io.ReadAll(io.LimitReader(zr, 256<<10))
+			return decoded
+		}
+	}
+	return head
+}
+
+// sentAny says whether out carried any of betas.
+func sentAny(out *http.Request, betas []string) bool {
+	for _, value := range out.Header.Values("Anthropic-Beta") {
+		for _, sent := range strings.Split(value, ",") {
+			for _, beta := range betas {
+				if strings.TrimSpace(sent) == beta {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // bedrockSignatureRefusal: Bedrock cannot verify a thinking block signed elsewhere (a conversation that began on a
@@ -273,6 +310,11 @@ func (t *bedrockTransport) rewrite(req *http.Request, body []byte) (*http.Reques
 	out.Host = target.Host
 	out.Header.Del("Authorization")
 	out.Header.Del("X-Api-Key")
+	// Only an encoding this transport can read, so a refusal can be matched (peekAnswer); the body is passed on as
+	// it came, with its Content-Encoding.
+	if out.Header.Get("Accept-Encoding") != "" {
+		out.Header.Set("Accept-Encoding", "gzip")
+	}
 	var betas []string
 	for _, value := range out.Header.Values("Anthropic-Beta") {
 		for _, beta := range strings.Split(value, ",") {
@@ -460,6 +502,9 @@ var bedrockCheckModels = []string{
 	"claude-haiku-4-5", "claude-fable-5-2", "claude-opus-4-8",
 }
 
+// bedrockMaxModels bounds the models kept for the hourly sweep: clients name what they like.
+const bedrockMaxModels = 64
+
 // bedrockModelRecheck: how often each model's answer is read again (Bedrock adds models).
 const bedrockModelRecheck = time.Hour
 
@@ -474,18 +519,18 @@ func startBedrockChecks(ctx context.Context, s *backendSeriesSelector, authID st
 	go func() {
 		defer close(done)
 		known := append([]string(nil), bedrockCheckModels...)
+		// Health comes from the first model alone; another model refused (Bedrock can deny access per model) is
+		// that model not served, not Bedrock out.
 		run := func(model string) {
 			served, reachable, conclusive, why := check(ctx, model)
 			if !conclusive || ctx.Err() != nil {
 				s.setBackupModelInconclusive(authID, model)
 				return
 			}
-			s.setBackupHealth(authID, reachable, why)
-			if reachable {
-				s.setBackupModel(authID, model, served, why)
-			} else {
-				s.setBackupModelInconclusive(authID, model)
+			if model == known[0] {
+				s.setBackupHealth(authID, reachable, why)
 			}
+			s.setBackupModel(authID, model, served && reachable, why)
 		}
 		for _, model := range known {
 			run(model)
@@ -499,7 +544,8 @@ func startBedrockChecks(ctx context.Context, s *backendSeriesSelector, authID st
 			case <-ctx.Done():
 				return
 			case model := <-queue:
-				if !slicesContains(known, model) {
+				// Models a request named are kept for the hourly sweep, up to bedrockMaxModels.
+				if !slicesContains(known, model) && len(known) < bedrockMaxModels {
 					known = append(known, model)
 				}
 				run(model)

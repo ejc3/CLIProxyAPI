@@ -182,3 +182,50 @@ func (p *decoratorProbe) Execute(ctx context.Context, auth *coreauth.Auth, _ cor
 	}
 	return coreexecutor.Response{}, nil
 }
+
+// A backup the core has cooled down (a 429 or a 5xx) is passed over for the next one, not allowed to block the rest.
+func TestACooledBackupFallsThroughToTheNext(t *testing.T) {
+	selector, auths := backupTiersTestSelector(t)
+	for _, auth := range auths {
+		if auth.ID == "credit-soon" {
+			auth.Unavailable = true
+			auth.NextRetryAfter = time.Now().Add(time.Hour)
+			auth.Quota = coreauth.QuotaState{Exceeded: true, NextRecoverAt: time.Now().Add(time.Hour)}
+		}
+	}
+	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("cooled", false), auths, "credit-late")
+	// One missing from the core's list is passed over too.
+	var without []*coreauth.Auth
+	for _, auth := range auths {
+		if auth.ID != "credit-soon" && auth.ID != "credit-late" {
+			without = append(without, auth)
+		}
+	}
+	selector.setBackupModel("bedrock", "claude-test", true, "test")
+	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("missing", false), without, "bedrock")
+}
+
+// Health comes from the first model checked; another model refused is only that model not served.
+func TestABedrockRefusalForOneModelIsThatModelOnly(t *testing.T) {
+	selector, _ := backupTiersTestSelector(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	checked := make(chan string, len(bedrockCheckModels))
+	done := startBedrockChecks(ctx, selector, "bedrock", func(_ context.Context, model string) (bool, bool, bool, string) {
+		defer func() { checked <- model }()
+		if model == "claude-opus-4-8" {
+			return false, false, true, "Bedrock refused the AWS credentials (HTTP Forbidden)"
+		}
+		return model == "claude-opus-5-5", true, true, "test"
+	}, nil, make(chan time.Time))
+	for range bedrockCheckModels {
+		<-checked
+	}
+	cancel()
+	<-done
+	selector.mu.Lock()
+	defer selector.mu.Unlock()
+	state := selector.backupLocked("bedrock")
+	if state.unavailable || !state.models["claude-opus-5-5"] || state.models["claude-opus-4-8"] {
+		t.Fatalf("unavailable=%v models=%v", state.unavailable, state.models)
+	}
+}

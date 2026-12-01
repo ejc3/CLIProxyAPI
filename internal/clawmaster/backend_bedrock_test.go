@@ -1,6 +1,8 @@
 package clawmaster
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"io"
 	"net/http"
@@ -190,7 +192,7 @@ func TestBedrockLiveReplay(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com"+captured.Get("path").String(), strings.NewReader(captured.Get("body").Raw))
 	captured.Get("headers").ForEach(func(k, v gjson.Result) bool {
 		name := strings.ToLower(k.String())
-		if strings.HasPrefix(name, "anthropic-") || name == "content-type" || name == "x-app" {
+		if strings.HasPrefix(name, "anthropic-") || name == "content-type" || name == "x-app" || name == "accept-encoding" {
 			req.Header.Set(k.String(), v.String())
 		}
 		return true
@@ -234,5 +236,60 @@ func TestBedrockTransportDropsThinkingItCannotVerify(t *testing.T) {
 	content := gjson.Get(bodies[1], "messages.1.content")
 	if len(content.Array()) != 1 || content.Get("0.type").String() != "tool_use" || gjson.Get(bodies[1], "messages.2.content.0.content").String() != "391" {
 		t.Fatalf("resent %s", bodies[1])
+	}
+}
+
+// Concurrent requests refused for the same beta each send again, though only the first finds it new.
+func TestBedrockTransportResendsEveryRequestRefusedForABeta(t *testing.T) {
+	refusal := "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Unexpected value(s) `advisor-tool-2026-03-01` for the `anthropic-beta` header.\"}}"
+	tr := &bedrockTransport{region: "us-east-1", creds: staticAWS{credentials.Value{AccessKeyID: "a", SecretAccessKey: "b"}}, refused: &bedrockRefusedBetas{}}
+	var betas []string
+	tr.next = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		betas = append(betas, r.Header.Get("Anthropic-Beta"))
+		if strings.Contains(r.Header.Get("Anthropic-Beta"), "advisor-tool") {
+			// Another request, refused at the same time, learned it while this one was out.
+			tr.refused.learn([]string{"advisor-tool-2026-03-01"})
+			return &http.Response{StatusCode: 400, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(refusal))}, nil
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	req, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("Anthropic-Beta", "claude-code-20250219,advisor-tool-2026-03-01")
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || len(betas) != 2 || betas[1] != "claude-code-20250219" {
+		t.Fatalf("status %d, sent %q", resp.StatusCode, betas)
+	}
+}
+
+// A refusal that came gzipped is still read, and the body passed on is whole.
+func TestBedrockTransportReadsAGzippedRefusal(t *testing.T) {
+	var zipped bytes.Buffer
+	zw := gzip.NewWriter(&zipped)
+	_, _ = zw.Write([]byte("{\"type\":\"error\",\"error\":{\"message\":\"messages.1.content.0: Invalid `signature` in `thinking` block\"}}"))
+	_ = zw.Close()
+	raw := zipped.Bytes()
+	sends := 0
+	tr := &bedrockTransport{region: "us-east-1", creds: staticAWS{credentials.Value{AccessKeyID: "a", SecretAccessKey: "b"}}, refused: &bedrockRefusedBetas{},
+		next: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			sends++
+			if r.Header.Get("Accept-Encoding") != "gzip" {
+				t.Fatalf("Accept-Encoding %q", r.Header.Get("Accept-Encoding"))
+			}
+			return &http.Response{StatusCode: 400, Header: http.Header{"Content-Encoding": {"gzip"}}, Body: io.NopCloser(bytes.NewReader(raw))}, nil
+		})}
+	body := `{"model":"m","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"s"},{"type":"text","text":"a"}]}]}`
+	req, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(body))
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br, zstd")
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	if sends != 2 || !bytes.Equal(got, raw) {
+		t.Fatalf("sends=%d, body passed on intact=%v", sends, bytes.Equal(got, raw))
 	}
 }

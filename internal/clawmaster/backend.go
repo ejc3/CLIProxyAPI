@@ -857,8 +857,18 @@ func (s *backendSeriesSelector) pick(ctx context.Context, provider, model string
 	// A paid API credential is not subscription capacity: do not use it to
 	// bypass the ten-percent reserve or an ordinary provider/request failure.
 	if switchable && len(s.backupIDs) > 0 && s.subscriptionsExhaustedLocked() {
-		if id := s.usableBackupLocked(availabilityModel); id != "" {
-			return s.pickBackupLocked(ctx, id, model, opts, auths, sessionID)
+		// The first that the core will also hand the request to: one it has cooled down (a 429 or a 5xx) is
+		// passed over for the next, not allowed to block the rest.
+		var lastErr error
+		for _, id := range s.usableBackupsLocked(availabilityModel) {
+			picked, err := s.pickBackupLocked(ctx, id, model, opts, auths, sessionID)
+			if err == nil {
+				return picked, nil
+			}
+			lastErr = err
+		}
+		if lastErr != nil {
+			return nil, lastErr
 		}
 	}
 	if sessionID != "" {
@@ -1087,17 +1097,20 @@ func (s *backendSeriesSelector) pickBackupLocked(ctx context.Context, backupID, 
 	if backup == nil {
 		return nil, backendRefuse(backendRefusalUnavailable, "the backup is unavailable")
 	}
+	picked, err := s.pickAuthLocked(ctx, model, opts, backup)
+	if err == nil && sessionID != "" && picked != nil {
+		picked, err = s.bindSessionLocked(ctx, sessionID, picked)
+	}
+	if err != nil || picked == nil {
+		return picked, err
+	}
 	if s.limiter == nil {
 		s.limiter = newEvery(time.Minute)
 	}
 	if name := s.backupNameLocked(backupID); s.limiter.allow("backup:" + name) {
 		lg().Warn("every subscription is rate limited by Anthropic"+s.reservedNoteLocked()+": using "+s.backupDescriptionLocked(backupID), "backup", name, "session", sessionTag(sessionID))
 	}
-	picked, err := s.pickAuthLocked(ctx, model, opts, backup)
-	if err == nil && sessionID != "" && picked != nil {
-		return s.bindSessionLocked(ctx, sessionID, picked)
-	}
-	return picked, err
+	return picked, nil
 }
 
 func (s *backendSeriesSelector) initializeLocked() {

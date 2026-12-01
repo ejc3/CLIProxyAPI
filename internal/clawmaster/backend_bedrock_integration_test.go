@@ -99,7 +99,7 @@ func TestBedrockBackupEndToEnd(t *testing.T) {
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "from Bedrock") {
 		sel := backend.seriesSelector
 		sel.mu.Lock()
-		t.Logf("exhausted=%v usable=%q state=%s models=%v", sel.subscriptionsExhaustedLocked(), sel.usableBackupLocked("claude-synthetic"), sel.backupStateLocked(), sel.backupStates[bedrockID].models)
+		t.Logf("exhausted=%v usable=%q state=%s models=%v", sel.subscriptionsExhaustedLocked(), sel.usableBackupsLocked("claude-synthetic"), sel.backupStateLocked(), sel.backupStates[bedrockID].models)
 		sel.mu.Unlock()
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
 	}
