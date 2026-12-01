@@ -3,6 +3,7 @@ package clawmaster
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -225,7 +226,55 @@ func TestABedrockRefusalForOneModelIsThatModelOnly(t *testing.T) {
 	selector.mu.Lock()
 	defer selector.mu.Unlock()
 	state := selector.backupLocked("bedrock")
-	if state.unavailable || !state.models["claude-opus-5-5"] || state.models["claude-opus-4-8"] {
+	if served, known := state.models["claude-opus-4-8"]; state.unavailable || !state.models["claude-opus-5-5"] || known || served {
 		t.Fatalf("unavailable=%v models=%v", state.unavailable, state.models)
+	}
+}
+
+// A sweep while the credentials are refused leaves the models unknown, not "not served": the next request for one
+// queues its check again.
+func TestACredentialFailureDuringASweepLeavesModelsUnknown(t *testing.T) {
+	selector, auths := backupTiersTestSelector(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	checked := make(chan string, len(bedrockCheckModels))
+	done := startBedrockChecks(ctx, selector, "bedrock", func(_ context.Context, model string) (bool, bool, bool, string) {
+		defer func() { checked <- model }()
+		return false, false, true, "no AWS credentials"
+	}, nil, make(chan time.Time))
+	for range bedrockCheckModels {
+		<-checked
+	}
+	cancel()
+	<-done
+	selector.mu.Lock()
+	state := selector.backupLocked("bedrock")
+	unavailable, models := state.unavailable, len(state.models)
+	selector.mu.Unlock()
+	if !unavailable || models != 0 {
+		t.Fatalf("unavailable=%v, %d models recorded", unavailable, models)
+	}
+	selector.setBackupHealth("bedrock", true, "credentials back")
+	for _, id := range []string{"credit-soon", "credit-late"} {
+		selector.setBackupHealth(id, false, "credit balance too low")
+	}
+	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("after", false), auths, "api-backup")
+	if len(selector.modelChecks) != 1 {
+		t.Fatal("a request for a model left unknown did not queue its check")
+	}
+}
+
+// Once full of names that are not served, the oldest of those are forgotten so a new model can still be checked.
+func TestTheBedrockModelListMakesRoomForNewModels(t *testing.T) {
+	selector, _ := backupTiersTestSelector(t)
+	for i := 0; i < bedrockMaxModels; i++ {
+		selector.setBackupModel("bedrock", fmt.Sprintf("client-name-%d", i), false, "test")
+	}
+	selector.setBackupModel("bedrock", "claude-opus-5-5", true, "test")
+	selector.mu.Lock()
+	defer selector.mu.Unlock()
+	state := selector.backupLocked("bedrock")
+	selector.queueModelCheckLocked(state, "claude-new-model")
+	if len(selector.modelChecks) != 1 || !state.models["claude-opus-5-5"] {
+		t.Fatalf("queued %d, models %d", len(selector.modelChecks), len(state.models))
 	}
 }

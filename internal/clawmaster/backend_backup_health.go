@@ -259,8 +259,19 @@ func (s *backendSeriesSelector) usableBackupsLocked(model string) []string {
 }
 
 func (s *backendSeriesSelector) queueModelCheckLocked(state *backupState, model string) {
-	if model == "" || s.modelChecks == nil || state.probing[model] || len(state.models) >= bedrockMaxModels {
+	if model == "" || s.modelChecks == nil || state.probing[model] {
 		return
+	}
+	if len(state.models) >= bedrockMaxModels {
+		// Full of names clients sent: forget the ones not served, so a new model can still be checked.
+		for name, served := range state.models {
+			if !served && !slicesContains(bedrockCheckModels, name) {
+				delete(state.models, name)
+			}
+		}
+		if len(state.models) >= bedrockMaxModels {
+			return
+		}
 	}
 	select {
 	case s.modelChecks <- model:

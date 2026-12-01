@@ -861,9 +861,10 @@ func (s *backendSeriesSelector) pick(ctx context.Context, provider, model string
 		// passed over for the next, not allowed to block the rest.
 		var lastErr error
 		for _, id := range s.usableBackupsLocked(availabilityModel) {
-			picked, err := s.pickBackupLocked(ctx, id, model, opts, auths, sessionID)
-			if err == nil {
-				return picked, nil
+			picked, bound, err := s.pickBackupLocked(ctx, id, model, opts, auths, sessionID)
+			if err == nil || bound {
+				// A failure to record the conversation's route is not the backup's: it is not retried elsewhere.
+				return picked, err
 			}
 			lastErr = err
 		}
@@ -1092,17 +1093,21 @@ func (s *backendSeriesSelector) noSubscriptionRefusalLocked(ctx context.Context,
 	return s.boundUnavailableErrorLocked(ctx, ranked[0].auth.ID, model)
 }
 
-func (s *backendSeriesSelector) pickBackupLocked(ctx context.Context, backupID, model string, opts coreexecutor.Options, auths []*coreauth.Auth, sessionID string) (*coreauth.Auth, error) {
+// pickBackupLocked picks this backup; bound says the pick succeeded and the error, if any, came from binding the
+// conversation to it.
+func (s *backendSeriesSelector) pickBackupLocked(ctx context.Context, backupID, model string, opts coreexecutor.Options, auths []*coreauth.Auth, sessionID string) (*coreauth.Auth, bool, error) {
 	backup := backendSeriesAuthByID(auths, s.provider, backupID)
 	if backup == nil {
-		return nil, backendRefuse(backendRefusalUnavailable, "the backup is unavailable")
+		return nil, false, backendRefuse(backendRefusalUnavailable, "the backup is unavailable")
 	}
 	picked, err := s.pickAuthLocked(ctx, model, opts, backup)
-	if err == nil && sessionID != "" && picked != nil {
-		picked, err = s.bindSessionLocked(ctx, sessionID, picked)
-	}
 	if err != nil || picked == nil {
-		return picked, err
+		return picked, false, err
+	}
+	if sessionID != "" {
+		if picked, err = s.bindSessionLocked(ctx, sessionID, picked); err != nil || picked == nil {
+			return picked, true, err
+		}
 	}
 	if s.limiter == nil {
 		s.limiter = newEvery(time.Minute)
@@ -1110,7 +1115,7 @@ func (s *backendSeriesSelector) pickBackupLocked(ctx context.Context, backupID, 
 	if name := s.backupNameLocked(backupID); s.limiter.allow("backup:" + name) {
 		lg().Warn("every subscription is rate limited by Anthropic"+s.reservedNoteLocked()+": using "+s.backupDescriptionLocked(backupID), "backup", name, "session", sessionTag(sessionID))
 	}
-	return picked, nil
+	return picked, true, nil
 }
 
 func (s *backendSeriesSelector) initializeLocked() {

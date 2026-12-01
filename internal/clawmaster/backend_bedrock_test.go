@@ -293,3 +293,42 @@ func TestBedrockTransportReadsAGzippedRefusal(t *testing.T) {
 		t.Fatalf("sends=%d, body passed on intact=%v", sends, bytes.Equal(got, raw))
 	}
 }
+
+// A refusal larger than what is read to match it reaches the caller byte for byte; the resend drops the thinking.
+func TestBedrockTransportPassesALargeRefusalOnWhole(t *testing.T) {
+	big := []byte("{\"type\":\"error\",\"error\":{\"message\":\"" + strings.Repeat("x", 200<<10) + "\"}}")
+	tr := &bedrockTransport{region: "us-east-1", creds: staticAWS{credentials.Value{AccessKeyID: "a", SecretAccessKey: "b"}}, refused: &bedrockRefusedBetas{},
+		next: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 400, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(big))}, nil
+		})}
+	req, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(`{"model":"m"}`))
+	req.Header.Set("Accept-Encoding", "identity")
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	if !bytes.Equal(got, big) {
+		t.Fatalf("passed on %d of %d bytes", len(got), len(big))
+	}
+	var resent []string
+	tr.next = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		b, _ := io.ReadAll(r.Body)
+		resent = append(resent, string(b))
+		if r.Header.Get("Accept-Encoding") != "identity" {
+			t.Fatalf("Accept-Encoding identity became %q", r.Header.Get("Accept-Encoding"))
+		}
+		if len(resent) == 1 {
+			return &http.Response{StatusCode: 400, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("Invalid `signature` in `thinking` block"))}, nil
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	req, _ = http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(`{"model":"m","messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"s"},{"type":"text","text":"a"}]}]}`))
+	req.Header.Set("Accept-Encoding", "identity")
+	if resp, err = tr.RoundTrip(req); err != nil || resp.StatusCode != 200 {
+		t.Fatalf("%v %v", resp, err)
+	}
+	if len(resent) != 2 || strings.Contains(resent[1], "thinking") || !strings.Contains(resent[1], `"text":"a"`) {
+		t.Fatalf("resent %q", resent)
+	}
+}

@@ -312,7 +312,7 @@ func (t *bedrockTransport) rewrite(req *http.Request, body []byte) (*http.Reques
 	out.Header.Del("X-Api-Key")
 	// Only an encoding this transport can read, so a refusal can be matched (peekAnswer); the body is passed on as
 	// it came, with its Content-Encoding.
-	if out.Header.Get("Accept-Encoding") != "" {
+	if ae := strings.TrimSpace(out.Header.Get("Accept-Encoding")); ae != "" && !strings.EqualFold(ae, "identity") {
 		out.Header.Set("Accept-Encoding", "gzip")
 	}
 	var betas []string
@@ -530,7 +530,13 @@ func startBedrockChecks(ctx context.Context, s *backendSeriesSelector, authID st
 			if model == known[0] {
 				s.setBackupHealth(authID, reachable, why)
 			}
-			s.setBackupModel(authID, model, served && reachable, why)
+			// Served or not is read only from a per-model answer (200 or 404). A refusal of the credentials says
+			// nothing of the model: it stays unknown, so the next request for it queues another check.
+			if reachable {
+				s.setBackupModel(authID, model, served, why)
+			} else {
+				s.setBackupModelInconclusive(authID, model)
+			}
 		}
 		for _, model := range known {
 			run(model)
