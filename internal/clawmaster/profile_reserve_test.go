@@ -187,8 +187,12 @@ func TestProfileReservesReloadWhenTheFileChanges(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if out := logs.String(); !strings.Contains(out, "reserve-reload-a=30/last-resort") {
-		t.Fatalf("the load did not log the mode:\n%s", out)
+	// The reserves are in use before the line saying so is written: wait for the line too.
+	for !strings.Contains(logs.String(), "reserve-reload-a=30/last-resort") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the load did not log the mode:\n%s", logs.String())
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	// A file that disappears keeps them too; the next good file is loaded.
 	if err := os.Remove(file); err != nil {
