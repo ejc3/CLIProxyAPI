@@ -656,6 +656,35 @@ claw-master connect --open 127.0.0.1:8444 --ca ca.pem -- --remote-control
   instead of as a hang inside Claude.
 - Defaults come from `CLAW_MASTER_OPEN` and `CLAW_MASTER_CA`.
 
+### The Messages API for apps: credit keys and Bedrock (`--api-loopback`)
+
+Apps (a server calling Claude through an Anthropic SDK, the Agent SDK, `curl`) reach the pool on a third
+listener that serves the Messages API itself, not a proxy for Claude Code:
+
+```bash
+claw-master serve claude-primary --next-profile claude-secondary \
+  --listen 10.0.0.10:8443 --state-dir /var/lib/claw-master \
+  --api-loopback 127.0.0.1:8445 \
+  --credit-api-keys env:CLAW_MASTER_CREDIT_API_KEYS --bedrock-region us-east-1
+```
+
+- **Only `POST /v1/messages` and `POST /v1/messages/count_tokens`** are served there; anything else is a 404.
+  An app sets the SDK's base URL to the tunnel's address and whatever API key the SDK insists on (it is dropped).
+- **Its requests never use a subscription.** They go to the credit keys (`--credit-api-keys`, a JSON file or
+  `env:VARIABLE` holding `[{"name":"a","key":"sk-ant-...","renews_day":15}]`; the one that renews soonest
+  first), then Claude in Amazon Bedrock (`--bedrock-region`, signed with the instance's AWS credentials, only
+  for a model Bedrock was checked to serve), then the paid key (`--backup-api-key`). With none able to take
+  the request, the answer is a 429.
+- **Claude Code never uses the credit keys or Bedrock.** Through the proxy it keeps the subscriptions and the
+  paid key, and a conversation bound to a credit key is refused there. Interactive Claude Code pointed at
+  the API listener is refused (its User-Agent names its entrypoint; `sdk-*` entrypoints, as for `claude -p`,
+  are served). The credits' terms cover the API and the Agent SDK, not Claude Code.
+- **The trust is the tunnel**, as for the open listener: a literal loopback address only, reachable only
+  through something that authenticates each app (Cloudflare Access with a service token per app). The
+  tunnel's own headers (`Cf-Access-*`, `Cf-Connecting-Ip`, `Cdn-Loop`) are dropped before a request goes
+  upstream. Logs and metrics name these requests' client `api`.
+- Without `--api-loopback`, the credit keys and Bedrock are never used, and `serve` logs a warning saying so.
+
 ### Programs that launch `claude` themselves (OpenClaw and other agent hosts)
 
 `connect` and `run` are launchers, not a proxy a client is pointed at: each launch starts its own forwarder

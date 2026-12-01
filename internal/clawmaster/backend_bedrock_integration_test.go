@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -55,11 +57,13 @@ func (rt *bedrockIntegrationTransport) RoundTripperFor(auth *coreauth.Auth) http
 	})
 }
 
-// Every subscription out: the request goes through the real Claude executor to Bedrock, signed with SigV4, the
-// model under Bedrock's prefix, and no API key or OAuth token on it.
+// An app's request goes through the real Claude executor to Bedrock, signed with SigV4, the model under Bedrock's
+// prefix, and no API key or OAuth token on it. Claude Code through the proxy, every subscription out, does not.
 func TestBedrockBackupEndToEnd(t *testing.T) {
-	t.Run("an SDK call goes to Bedrock", func(t *testing.T) { bedrockEndToEnd(t, "claude-cli/2.1.332 (external, sdk-cli)", true) })
-	t.Run("interactive Claude Code does not", func(t *testing.T) { bedrockEndToEnd(t, "claude-cli/2.1.332 (external, cli)", false) })
+	t.Run("an app's call goes to Bedrock", func(t *testing.T) { bedrockEndToEnd(t, "Anthropic/Python 0.70.0", true) })
+	t.Run("claude -p through the proxy does not", func(t *testing.T) {
+		bedrockEndToEnd(t, "claude-cli/2.1.332 (external, sdk-cli)", false)
+	})
 }
 
 func bedrockEndToEnd(t *testing.T, userAgent string, wantBedrock bool) {
@@ -94,42 +98,77 @@ func bedrockEndToEnd(t *testing.T, userAgent string, wantBedrock bool) {
 	aws := staticAWS{credentials.Value{AccessKeyID: "AKIDSYNTHETIC", SecretAccessKey: "synthetic-secret", SessionToken: "synthetic-session"}}
 	backend.manager.RegisterExecutor(withBedrockBackup(runtimeexecutor.NewClaudeExecutor(cfg), bedrockID, "us-east-1", aws))
 
-	request := httptest.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(`{"model":"claude-synthetic","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`))
-	request.Header.Set("X-Claude-Code-Session-Id", integrationClaudeSession)
-	request.Header.Set("User-Agent", userAgent)
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Anthropic-Version", "2023-06-01")
-	request = request.WithContext(coreexecutor.WithNativeClaudeProtocolHeaders(request.Context(), request.Header))
-	response := httptest.NewRecorder()
-	backend.Handler().ServeHTTP(response, request)
+	body := `{"model":"claude-synthetic","max_tokens":16,"messages":[{"role":"user","content":"hello"}]}`
 	if !wantBedrock {
+		// Claude Code through the proxy: what handleAPI hands the backend.
+		request := httptest.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(body))
+		request.Header.Set("X-Claude-Code-Session-Id", integrationClaudeSession)
+		request.Header.Set("User-Agent", userAgent)
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Anthropic-Version", "2023-06-01")
+		request = request.WithContext(coreexecutor.WithNativeClaudeProtocolHeaders(request.Context(), request.Header))
+		response := httptest.NewRecorder()
+		backend.Handler().ServeHTTP(response, request)
 		transport.mu.Lock()
 		defer transport.mu.Unlock()
 		if response.Code != http.StatusTooManyRequests || len(transport.bedrock) != 0 {
-			t.Fatalf("interactive Claude Code: status=%d, %d requests to Bedrock", response.Code, len(transport.bedrock))
+			t.Fatalf("Claude Code through the proxy: status=%d, %d requests to Bedrock", response.Code, len(transport.bedrock))
 		}
 		return
 	}
-	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "from Bedrock") {
+	// An app: through a real API listener, as the tunnel delivers it (Cloudflare Access's headers, an SDK's dummy key).
+	certs, err := loadOrCreatePersistentCertificate(filepath.Join(canonicalTestTempDir(t), "state"), []net.IP{net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy, err := startServerProxy(certs, "127.0.0.1:0", "", "127.0.0.1:0", backend.Handler())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = proxy.Close() })
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+proxy.APIAddr()+"/v1/messages", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("User-Agent", userAgent)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Anthropic-Version", "2023-06-01")
+	request.Header.Set("X-Api-Key", "unused")
+	request.Header.Set("Cf-Access-Jwt-Assertion", "synthetic.jwt.value")
+	request.Header.Set("Cf-Access-Client-Secret", "synthetic-client-secret")
+	client := &http.Client{Transport: &http.Transport{Proxy: nil}}
+	t.Cleanup(client.CloseIdleConnections)
+	resp, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	got, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(got), "from Bedrock") {
 		sel := backend.seriesSelector
 		sel.mu.Lock()
-		t.Logf("exhausted=%v usable=%q state=%s models=%v", sel.subscriptionsExhaustedLocked(), sel.usableBackupsLocked("claude-synthetic", false), sel.backupStateLocked(), sel.backupStates[bedrockID].models)
+		t.Logf("exhausted=%v usable=%q state=%s models=%v", sel.subscriptionsExhaustedLocked(), sel.usableBackupsLocked("claude-synthetic", true), sel.backupStateLocked(), sel.backupStates[bedrockID].models)
 		sel.mu.Unlock()
-		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+		t.Fatalf("status=%d body=%s", resp.StatusCode, got)
 	}
 	transport.mu.Lock()
 	defer transport.mu.Unlock()
 	if len(transport.bedrock) != 1 {
 		t.Fatalf("%d requests reached Bedrock", len(transport.bedrock))
 	}
-	sent, body := transport.bedrock[0], transport.bodies[0]
-	if sent.URL.Path != "/anthropic/v1/messages" || gjson.GetBytes(body, "model").String() != "anthropic.claude-synthetic" {
-		t.Fatalf("Bedrock got %s with model %q", sent.URL, gjson.GetBytes(body, "model").String())
+	sent, sentBody := transport.bedrock[0], transport.bodies[0]
+	if sent.URL.Path != "/anthropic/v1/messages" || gjson.GetBytes(sentBody, "model").String() != "anthropic.claude-synthetic" {
+		t.Fatalf("Bedrock got %s with model %q", sent.URL, gjson.GetBytes(sentBody, "model").String())
 	}
 	if !strings.HasPrefix(sent.Header.Get("Authorization"), "AWS4-HMAC-SHA256 Credential=AKIDSYNTHETIC/") || sent.Header.Get("X-Amz-Security-Token") != "synthetic-session" {
 		t.Fatalf("not signed: %q", sent.Header.Get("Authorization"))
 	}
-	if sent.Header.Get("X-Api-Key") != "" || strings.Contains(string(body), "sk-ant-oat01") || strings.Contains(sent.Header.Get("Authorization"), "Bearer") {
+	if sent.Header.Get("X-Api-Key") != "" || strings.Contains(string(sentBody), "sk-ant-oat01") || strings.Contains(sent.Header.Get("Authorization"), "Bearer") {
 		t.Fatal("an API key or subscription token reached Bedrock")
+	}
+	for name := range sent.Header {
+		if strings.HasPrefix(strings.ToLower(name), "cf-") {
+			t.Fatalf("the tunnel's header %s reached Bedrock", name)
+		}
 	}
 }

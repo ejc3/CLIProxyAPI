@@ -41,20 +41,39 @@ func backupTiersTestSelector(t *testing.T) (*backendSeriesSelector, []*coreauth.
 	return selector, auths
 }
 
-// Every subscription out: the credits that renew first are spent first, then the other credits, then Bedrock for a
+// requireAPICallerPick: a request on the apps' API endpoint picks wantID.
+func requireAPICallerPick(t *testing.T, selector *backendSeriesSelector, opts coreexecutor.Options, auths []*coreauth.Auth, wantID string) {
+	t.Helper()
+	ctx := withAPICaller(withBackendAttempt(t.Context()))
+	auth, err := selector.Pick(ctx, "mixed", backendAuthSelectionModel, opts, auths)
+	if err != nil || auth == nil || auth.ID != wantID {
+		t.Fatalf("Pick() = %v, %v, want %q", authID(auth), err, wantID)
+	}
+	commitBackendRouteAttempt(ctx, auth.ID)
+	releaseBackendRouteAttempt(ctx)
+}
+
+func authID(auth *coreauth.Auth) string {
+	if auth == nil {
+		return "<nil>"
+	}
+	return auth.ID
+}
+
+// An app's request: the credits that renew first are spent first, then the other credits, then Bedrock for a
 // model it serves, then the paid key.
 func TestBackupsGoCreditsBySoonestRenewalThenBedrockThenPaid(t *testing.T) {
 	selector, auths := backupTiersTestSelector(t)
 	selector.setBackupModel("bedrock", "claude-test", true, "test")
-	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("one", false), auths, "credit-soon")
+	requireAPICallerPick(t, selector, backendAPIBackupTestOptions("one", false), auths, "credit-soon")
 	selector.setBackupHealth("credit-soon", false, "credit balance too low")
-	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("two", false), auths, "credit-late")
+	requireAPICallerPick(t, selector, backendAPIBackupTestOptions("two", false), auths, "credit-late")
 	selector.noteBackupUpstream("credit-late", &backendUpstreamError{status: 400, body: []byte(creditRefusal)})
-	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("three", false), auths, "bedrock")
+	requireAPICallerPick(t, selector, backendAPIBackupTestOptions("three", false), auths, "bedrock")
 	selector.setBackupHealth("bedrock", false, "Bedrock refused the AWS credentials")
-	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("four", false), auths, "api-backup")
+	requireAPICallerPick(t, selector, backendAPIBackupTestOptions("four", false), auths, "api-backup")
 	selector.setBackupHealth("api-backup", false, "credit balance too low")
-	auth, err := selector.Pick(withBackendAttempt(t.Context()), "mixed", backendAuthSelectionModel, backendAPIBackupTestOptions("five", false), auths)
+	auth, err := selector.Pick(withAPICaller(withBackendAttempt(t.Context())), "mixed", backendAuthSelectionModel, backendAPIBackupTestOptions("five", false), auths)
 	var refusal *backendRefusalError
 	if auth != nil || !errors.As(err, &refusal) || refusal.kind != backendRefusalQuota {
 		t.Fatalf("Pick() = %#v, %v; want the weekly-limit refusal once every backup is out", auth, err)
@@ -74,7 +93,7 @@ func TestBedrockTakesOnlyModelsItServes(t *testing.T) {
 	for _, id := range []string{"credit-soon", "credit-late"} {
 		selector.setBackupHealth(id, false, "credit balance too low")
 	}
-	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("unknown", false), auths, "api-backup")
+	requireAPICallerPick(t, selector, backendAPIBackupTestOptions("unknown", false), auths, "api-backup")
 	select {
 	case model := <-selector.modelChecks:
 		if model != "claude-test" {
@@ -83,24 +102,23 @@ func TestBedrockTakesOnlyModelsItServes(t *testing.T) {
 	default:
 		t.Fatal("a model Bedrock was not checked for was not queued")
 	}
-	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("still-unknown", false), auths, "api-backup")
+	requireAPICallerPick(t, selector, backendAPIBackupTestOptions("still-unknown", false), auths, "api-backup")
 	if len(selector.modelChecks) != 0 {
 		t.Fatal("a model already queued was queued again")
 	}
 	selector.setBackupModel("bedrock", "claude-test", false, "Bedrock does not serve this model")
-	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("not-served", false), auths, "api-backup")
+	requireAPICallerPick(t, selector, backendAPIBackupTestOptions("not-served", false), auths, "api-backup")
 	selector.setBackupModel("bedrock", "claude-test", true, "a token count was answered")
-	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("served", false), auths, "bedrock")
+	requireAPICallerPick(t, selector, backendAPIBackupTestOptions("served", false), auths, "bedrock")
 }
 
-// A conversation on a backup moves to the next one when its backup runs out, and back to a subscription as soon as
-// one is usable.
-func TestAConversationMovesBetweenBackupsAndBack(t *testing.T) {
+// An app's requests move to the next backup when one runs out, and never to a subscription, even one with capacity.
+func TestAPICallersMoveBetweenBackupsAndNeverToASubscription(t *testing.T) {
 	selector, auths := backupTiersTestSelector(t)
 	opts := backendAPIBackupTestOptions("moving", false)
-	requireBackendAPIBackupPick(t, selector, opts, auths, "credit-soon")
+	requireAPICallerPick(t, selector, opts, auths, "credit-soon")
 	selector.setBackupHealth("credit-soon", false, "credit balance too low")
-	requireBackendAPIBackupPick(t, selector, opts, auths, "credit-late")
+	requireAPICallerPick(t, selector, opts, auths, "credit-late")
 	selector.mu.Lock()
 	reason := selector.switchReasonLocked("credit-soon", "credit-late")
 	selector.mu.Unlock()
@@ -108,7 +126,8 @@ func TestAConversationMovesBetweenBackupsAndBack(t *testing.T) {
 		t.Fatalf("switch reason %q", reason)
 	}
 	liftRejection(selector, "subscription-a")
-	requireBackendAPIBackupPick(t, selector, opts, auths, "subscription-a")
+	requireAPICallerPick(t, selector, opts, auths, "credit-late")
+	requireAPICallerPick(t, selector, backendAPIBackupTestOptions("", false), auths, "credit-late")
 }
 
 func TestNextRenewal(t *testing.T) {
@@ -195,7 +214,7 @@ func TestACooledBackupFallsThroughToTheNext(t *testing.T) {
 			auth.Quota = coreauth.QuotaState{Exceeded: true, NextRecoverAt: time.Now().Add(time.Hour)}
 		}
 	}
-	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("cooled", false), auths, "credit-late")
+	requireAPICallerPick(t, selector, backendAPIBackupTestOptions("cooled", false), auths, "credit-late")
 	// One missing from the core's list is passed over too.
 	var without []*coreauth.Auth
 	for _, auth := range auths {
@@ -204,7 +223,7 @@ func TestACooledBackupFallsThroughToTheNext(t *testing.T) {
 		}
 	}
 	selector.setBackupModel("bedrock", "claude-test", true, "test")
-	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("missing", false), without, "bedrock")
+	requireAPICallerPick(t, selector, backendAPIBackupTestOptions("missing", false), without, "bedrock")
 }
 
 // Health comes from the first model checked; another model refused is only that model not served.
@@ -258,7 +277,7 @@ func TestACredentialFailureDuringASweepLeavesModelsUnknown(t *testing.T) {
 	for _, id := range []string{"credit-soon", "credit-late"} {
 		selector.setBackupHealth(id, false, "credit balance too low")
 	}
-	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("after", false), auths, "api-backup")
+	requireAPICallerPick(t, selector, backendAPIBackupTestOptions("after", false), auths, "api-backup")
 	if len(selector.modelChecks) != 1 {
 		t.Fatal("a request for a model left unknown did not queue its check")
 	}
@@ -296,8 +315,9 @@ func TestInteractiveClaudeCodeIsToldApartByItsEntrypoint(t *testing.T) {
 	}
 }
 
-// Interactive Claude Code never goes to the credit keys or Bedrock: only the paid key. An SDK or API caller does.
-func TestCreditsAndBedrockAreForInferenceCallsOnly(t *testing.T) {
+// Claude Code through the proxy never goes to the credit keys or Bedrock, whatever its entrypoint: only the paid key.
+// An app on the API endpoint does, and interactive Claude Code pointed at that endpoint is refused.
+func TestCreditsAndBedrockAreForTheAPIEndpointOnly(t *testing.T) {
 	selector, auths := backupTiersTestSelector(t)
 	selector.setBackupModel("bedrock", "claude-test", true, "test")
 	withAgent := func(session, ua string) coreexecutor.Options {
@@ -306,27 +326,39 @@ func TestCreditsAndBedrockAreForInferenceCallsOnly(t *testing.T) {
 		return opts
 	}
 	requireBackendAPIBackupPick(t, selector, withAgent("cc", "claude-cli/2.1.332 (external, cli)"), auths, "api-backup")
-	requireBackendAPIBackupPick(t, selector, withAgent("sdk", "claude-cli/2.1.332 (external, sdk-cli)"), auths, "credit-soon")
-	requireBackendAPIBackupPick(t, selector, withAgent("api", "Anthropic/Python 0.70.0"), auths, "credit-soon")
-	selector.setBackupHealth("api-backup", false, "credit balance too low")
-	auth, err := selector.Pick(withBackendAttempt(t.Context()), "mixed", backendAuthSelectionModel, withAgent("cc2", "claude-cli/2.1.332 (external, cli)"), auths)
+	requireBackendAPIBackupPick(t, selector, withAgent("sdk", "claude-cli/2.1.332 (external, sdk-cli)"), auths, "api-backup")
+	requireBackendAPIBackupPick(t, selector, withAgent("app", "Anthropic/Python 0.70.0"), auths, "api-backup")
+	requireAPICallerPick(t, selector, withAgent("app2", "Anthropic/Python 0.70.0"), auths, "credit-soon")
+	requireAPICallerPick(t, selector, withAgent("sdk2", "claude-cli/2.1.332 (external, sdk-cli)"), auths, "credit-soon")
+	auth, err := selector.Pick(withAPICaller(withBackendAttempt(t.Context())), "mixed", backendAuthSelectionModel, withAgent("cc-on-api", "claude-cli/2.1.332 (external, cli)"), auths)
 	var refusal *backendRefusalError
+	if auth != nil || !errors.As(err, &refusal) || refusal.kind != backendRefusalInvalid {
+		t.Fatalf("Pick() = %v, %v; interactive Claude Code on the API endpoint must be refused", authID(auth), err)
+	}
+	selector.setBackupHealth("api-backup", false, "credit balance too low")
+	auth, err = selector.Pick(withBackendAttempt(t.Context()), "mixed", backendAuthSelectionModel, withAgent("sdk3", "claude-cli/2.1.332 (external, sdk-cli)"), auths)
 	if auth != nil || !errors.As(err, &refusal) || refusal.kind != backendRefusalQuota {
-		t.Fatalf("Pick() = %#v, %v; interactive Claude Code must wait, not use credits or Bedrock", auth, err)
+		t.Fatalf("Pick() = %v, %v; Claude Code through the proxy must wait, not use credits or Bedrock", authID(auth), err)
 	}
 }
 
-// A conversation that began headless on a credit key and carries state bound to it is refused when continued
-// interactively, not served from the credits.
-func TestInteractiveClaudeCodeNeverContinuesOnCredits(t *testing.T) {
+// A conversation bound to a credit key (by an older server, which let headless Claude Code use them) is refused
+// through the proxy, not continued on the credits.
+func TestClaudeCodeNeverContinuesOnCredits(t *testing.T) {
 	selector, auths := backupTiersTestSelector(t)
-	headless := backendAPIBackupTestOptions("resumed", false)
-	headless.Headers.Set("User-Agent", "claude-cli/2.1.332 (external, sdk-cli)")
-	requireBackendAPIBackupPick(t, selector, headless, auths, "credit-soon")
-	interactive := backendAPIBackupTestOptions("resumed", true)
-	interactive.Headers.Set("User-Agent", "claude-cli/2.1.332 (external, cli)")
-	auth, err := selector.Pick(withBackendAttempt(t.Context()), "mixed", backendAuthSelectionModel, interactive, auths)
-	if auth != nil || err == nil || !strings.Contains(err.Error(), "inference calls only") {
-		t.Fatalf("Pick() = %#v, %v; want a refusal", auth, err)
+	ctx := withBackendAttempt(t.Context())
+	opts := backendAPIBackupTestOptions("resumed", true)
+	sessionID, _ := backendSeriesSessionIDs(opts)
+	selector.mu.Lock()
+	_, err := selector.bindSessionLocked(ctx, sessionID, backendSeriesAuthByID(auths, "claude", "credit-soon"))
+	selector.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitBackendRouteAttempt(ctx, "credit-soon")
+	releaseBackendRouteAttempt(ctx)
+	auth, err := selector.Pick(withBackendAttempt(t.Context()), "mixed", backendAuthSelectionModel, opts, auths)
+	if auth != nil || err == nil || !strings.Contains(err.Error(), "apps' API endpoint only") {
+		t.Fatalf("Pick() = %v, %v; want a refusal", authID(auth), err)
 	}
 }

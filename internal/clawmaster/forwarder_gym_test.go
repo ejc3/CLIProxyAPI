@@ -168,7 +168,7 @@ func startForwarderGymMaster(t *testing.T) *forwarderGymMaster {
 			}
 		}
 	})
-	m.proxy, err = startServerProxy(certs, "127.0.0.1:0", "127.0.0.1:0", inference)
+	m.proxy, err = startServerProxy(certs, "127.0.0.1:0", "127.0.0.1:0", "", inference)
 	if err != nil {
 		t.Fatal(err)
 	}

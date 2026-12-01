@@ -203,7 +203,7 @@ func TestEachRequestKnowsTheProjectItsTunnelNamed(t *testing.T) {
 	}
 	var mu sync.Mutex
 	projects := []string{}
-	proxy, err := startServerProxy(certs, "127.0.0.1:0", "127.0.0.1:0", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	proxy, err := startServerProxy(certs, "127.0.0.1:0", "127.0.0.1:0", "", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		projects = append(projects, projectFromContext(r.Context()))
 		mu.Unlock()

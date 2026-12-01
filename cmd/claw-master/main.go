@@ -245,7 +245,7 @@ func run(args []string) (int, error) {
 	var backupAPIKeySource string
 	var creditKeysSource, bedrockRegion string
 	var modelMap modelMapFlag
-	var listen, stateDir, openLoopback string
+	var listen, stateDir, openLoopback, apiLoopback string
 	var balanced bool
 	var drainTimeout time.Duration
 	var profileReserveFile string
@@ -271,12 +271,13 @@ func run(args []string) (int, error) {
 	case "serve":
 		flags.Var(&nextProfiles, "next-profile", "additional inference profile for quota-aware subscription rotation")
 		flags.StringVar(&backupAPIKeySource, "backup-api-key", "", "final-backup API key file path or env:VARIABLE")
-		flags.StringVar(&creditKeysSource, "credit-api-keys", "", `API keys with monthly credits, for inference calls (SDK and API callers, claude -p; never interactive Claude Code) once every subscription is out, soonest renewal first: a JSON file or env:VARIABLE holding [{"name":"a","key":"sk-ant-...","renews_day":15}]`)
-		flags.StringVar(&bedrockRegion, "bedrock-region", "", "after the credit keys, send inference calls (never interactive Claude Code) to Claude in Amazon Bedrock (bedrock-mantle) in this region, with the instance's AWS credentials")
+		flags.StringVar(&creditKeysSource, "credit-api-keys", "", `API keys with monthly credits, for the apps' API endpoint (--api-loopback) only, never Claude Code, soonest renewal first: a JSON file or env:VARIABLE holding [{"name":"a","key":"sk-ant-...","renews_day":15}]`)
+		flags.StringVar(&bedrockRegion, "bedrock-region", "", "after the credit keys, serve the apps' API endpoint (--api-loopback; never Claude Code) from Claude in Amazon Bedrock (bedrock-mantle) in this region, with the instance's AWS credentials")
 		flags.Var(&modelMap, "map", "exact model mapping INCOMING:TARGET (repeatable)")
 		flags.StringVar(&listen, "listen", "", "private ADDRESS:PORT to serve client boxes on")
 		flags.StringVar(&stateDir, "state-dir", "", "private directory holding the server's CA")
 		flags.StringVar(&openLoopback, "open-loopback", "", "also serve plain HTTP with NO client certificate on this loopback ADDRESS:PORT, for an authenticating tunnel")
+		flags.StringVar(&apiLoopback, "api-loopback", "", "also serve the Messages API for apps (POST /v1/messages) as plain HTTP on this loopback ADDRESS:PORT, for an authenticating tunnel; only the credit keys, Bedrock and the paid key serve it, never a subscription")
 		flags.BoolVar(&balanced, "balanced", false, "a load balancer in front stops sending new connections here once a rollout begins: a stopping server serves its existing connections, closing each, instead of refusing their requests")
 		flags.DurationVar(&drainTimeout, "drain-timeout", 0, "how long a stopping server lets running requests finish (default 60s; keep systemd's TimeoutStopSec above it)")
 		flags.StringVar(&profileReserveFile, "profile-reserve-file", "", "a file of PROFILE=N or PROFILE=N last-resort lines: hold the last N% (0-100) of that subscription's weekly allowance out of the pool, or with last-resort use it only when every other subscription is out; re-read when it changes")
@@ -400,7 +401,7 @@ func run(args []string) (int, error) {
 		// success and never restart it.
 		if err := clawmaster.Serve(ctx, profiles, clawmaster.ServeOptions{
 			LaunchOptions: clawmaster.LaunchOptions{BackupAPIKey: backupAPIKey, BackupAPIKeyEnv: consumedKeyEnv, Backups: backups, ModelMap: modelMap},
-			Listen:        listen, StateDir: stateDir, OpenLoopback: openLoopback, Out: os.Stderr, SnapshotInterval: quotaLogInterval,
+			Listen:        listen, StateDir: stateDir, OpenLoopback: openLoopback, APILoopback: apiLoopback, Out: os.Stderr, SnapshotInterval: quotaLogInterval,
 			Balanced: balanced, DrainTimeout: drainTimeout,
 		}); err != nil {
 			return 1, err

@@ -22,7 +22,7 @@ func startServerWithOpenListener(t *testing.T) (*processCertificate, *Proxy) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	proxy, err := startServerProxy(certs, "127.0.0.1:0", "127.0.0.1:0", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "served") }))
+	proxy, err := startServerProxy(certs, "127.0.0.1:0", "127.0.0.1:0", "", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "served") }))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,7 +74,7 @@ func TestTheOpenListenerRefusesAnythingButLoopback(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, bad := range []string{"10.0.0.10:8444", "0.0.0.0:8444", "8.8.8.8:8444", "example.com:8444", ":8444", "127.0.0.1"} {
-		proxy, err := startServerProxy(certs, "127.0.0.1:0", bad, http.NotFoundHandler())
+		proxy, err := startServerProxy(certs, "127.0.0.1:0", bad, "", http.NotFoundHandler())
 		if err == nil {
 			_ = proxy.Close()
 			t.Errorf("open listener on %q was accepted", bad)
