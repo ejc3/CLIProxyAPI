@@ -7,11 +7,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type appAPISeen struct {
@@ -124,6 +127,9 @@ func TestTheAppAPIListenerServesNothingElse(t *testing.T) {
 		{http.MethodGet, "/v1/messages", nil, http.StatusMethodNotAllowed},
 		{http.MethodGet, proxyProbePath, nil, http.StatusNotFound},
 		{http.MethodPost, "/v1/messages", http.Header{"Content-Encoding": {"gzip"}}, http.StatusUnsupportedMediaType},
+		{http.MethodPost, "/v1/messages", nil, http.StatusUnsupportedMediaType},
+		{http.MethodPost, "/v1/messages", http.Header{"Content-Type": {"text/plain"}}, http.StatusUnsupportedMediaType},
+		{http.MethodPost, "/v1/messages", http.Header{"Content-Type": {"application/x-www-form-urlencoded"}}, http.StatusUnsupportedMediaType},
 	} {
 		status, body := appAPIDo(t, c.method, base+c.path, c.header, `{}`)
 		if status != c.want || !strings.Contains(body, `"type":"error"`) {
@@ -179,6 +185,79 @@ func TestTheAppAPIListenerRefusesAnythingButLoopback(t *testing.T) {
 		if proxy, err := startServerProxy(certs, "127.0.0.1:0", "", bad, http.NotFoundHandler()); err == nil {
 			_ = proxy.Close()
 			t.Fatalf("API listener on %q was accepted", bad)
+		}
+	}
+}
+
+// A stopping server without a balancer lets an app's running request finish and turns a new one away with the
+// retryable 529; once closed, the API listener is gone.
+func TestTheAppAPIListenerDrainsAndCloses(t *testing.T) {
+	certs, err := loadOrCreatePersistentCertificate(filepath.Join(canonicalTestTempDir(t), "state"), []net.IP{net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var first sync.Once
+	proxy, err := startServerProxy(certs, "127.0.0.1:0", "", "127.0.0.1:0", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		held := false
+		first.Do(func() { held = true })
+		if held {
+			close(entered)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		_, _ = io.WriteString(w, "served")
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = proxy.Close() })
+	base := "http://" + proxy.APIAddr() + "/v1/messages"
+	json := http.Header{"Content-Type": {"application/json"}}
+	type result struct {
+		status int
+		body   string
+	}
+	running := make(chan result, 1)
+	go func() {
+		status, body := appAPIDo(t, http.MethodPost, base, json, `{}`)
+		running <- result{status, body}
+	}()
+	<-entered
+	drained := make(chan struct{})
+	go func() { proxy.Drain(time.Minute); close(drained) }()
+	for !proxy.isDraining() {
+		runtime.Gosched()
+	}
+	if status, body := appAPIDo(t, http.MethodPost, base, json, `{}`); status != 529 || !strings.Contains(body, "overloaded_error") {
+		t.Fatalf("a new request while draining: %d %q", status, body)
+	}
+	close(release)
+	if got := <-running; got.status != http.StatusOK || got.body != "served" {
+		t.Fatalf("the running request: %+v", got)
+	}
+	<-drained
+	_ = proxy.Close()
+	if conn, err := net.Dial("tcp", proxy.APIAddr()); err == nil {
+		_ = conn.Close()
+		t.Fatal("the API listener still accepts after Close")
+	}
+}
+
+// An app's refusal is a plain 429 naming the reason: none of the subscription rate-limit headers or text a Claude Code
+// session reads as its own account's weekly limit.
+func TestAnAppsRefusalIsAPlain429(t *testing.T) {
+	rec := httptest.NewRecorder()
+	writeBackendRefusal(rec, &backendRefusalError{kind: backendRefusalQuota, apiCaller: true, reason: "no credit key, Bedrock or paid key can take claude-test now"})
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "no credit key") || !strings.Contains(rec.Body.String(), "rate_limit_error") {
+		t.Fatalf("%d %s", rec.Code, rec.Body.String())
+	}
+	for name := range rec.Header() {
+		if strings.HasPrefix(strings.ToLower(name), "anthropic-ratelimit") {
+			t.Fatalf("%s on an app's refusal", name)
 		}
 	}
 }

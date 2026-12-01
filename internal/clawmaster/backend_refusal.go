@@ -50,8 +50,11 @@ type backendRefusalError struct {
 	authID  string    // bound-subscription refusals: which subscription, for the remembered upstream error
 	relayed bool      // Anthropic answered this request with an error, and the session receives that error as sent
 	fable   bool      // quota: the weekly Fable allowance, not the subscription, is used up
-	model   string
-	cause   error
+	// apiCaller: an app's request that no backup could take. A plain 429 naming the reason, without the subscription
+	// rate-limit headers and text a Claude Code session reads as its own account's weekly limit.
+	apiCaller bool
+	model     string
+	cause     error
 }
 
 func (e *backendRefusalError) Error() string { return e.reason }
@@ -473,6 +476,11 @@ func writeBackendFailure(ctx context.Context, w http.ResponseWriter, fallbackSta
 }
 
 func writeBackendRefusal(w http.ResponseWriter, refusal *backendRefusalError) {
+	if refusal.apiCaller {
+		w.Header().Set("Claw-Master-Reason", refusal.reason)
+		backendAnthropicError(w, refusal.kind.status(), refusal.kind.errorType(), "claw-master: "+refusal.reason)
+		return
+	}
 	if refusal.kind == backendRefusalQuota && refusal.fable {
 		writeBackendFableQuotaHeaders(w.Header(), refusal.resetAt)
 	} else if refusal.kind == backendRefusalQuota {

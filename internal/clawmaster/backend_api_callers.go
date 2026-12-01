@@ -2,6 +2,7 @@ package clawmaster
 
 import (
 	"context"
+	"time"
 
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -22,6 +23,23 @@ func isAPICaller(ctx context.Context) bool {
 	return caller
 }
 
+// noteAPICallerSelection logs an app's refused request, once a minute per reason, at info: the routing summary and
+// the "no inference account could be chosen" line (which the NoAccountAvailable alarm counts) are about Claude Code's
+// subscriptions, which an app never uses. Its requests are counted per client ("api") by the request meter.
+func (s *backendSeriesSelector) noteAPICallerSelection(model string, err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.limiter == nil {
+		s.limiter = newEvery(time.Minute)
+	}
+	if s.limiter.allow("api-refusal:" + err.Error()) {
+		lg().Info("an app's request was refused", "model", modelLabel(model), "reason", err.Error())
+	}
+}
+
 // pickForAPICallerLocked serves an API caller from the backups in order (credits by soonest renewal, then Bedrock
 // for a model it serves, then the paid key), whatever the subscriptions have left. It binds no conversation: an
 // API caller's request carries its whole context. Interactive Claude Code pointed at this endpoint is refused, so
@@ -30,16 +48,10 @@ func (s *backendSeriesSelector) pickForAPICallerLocked(ctx context.Context, mode
 	if interactiveClaudeCode(opts.Headers) {
 		return nil, backendRefuse(backendRefusalInvalid, "this endpoint serves apps and SDK calls, not interactive Claude Code; run Claude Code through claw-master connect")
 	}
-	var lastErr error
 	for _, id := range s.usableBackupsLocked(availabilityModel, true) {
-		picked, _, err := s.pickBackupLocked(ctx, id, model, opts, auths, "")
-		if err == nil {
+		if picked, _, err := s.pickBackupLocked(ctx, id, model, opts, auths, ""); err == nil {
 			return picked, nil
 		}
-		lastErr = err
 	}
-	if lastErr != nil {
-		return nil, lastErr
-	}
-	return nil, backendRefuse(backendRefusalQuota, "no credit key, Bedrock or paid key can take "+modelLabel(availabilityModel)+" now")
+	return nil, &backendRefusalError{kind: backendRefusalQuota, apiCaller: true, reason: "no credit key, Bedrock or paid key can take " + modelLabel(availabilityModel) + " now"}
 }

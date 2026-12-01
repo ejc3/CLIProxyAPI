@@ -61,12 +61,16 @@ func (rt *bedrockIntegrationTransport) RoundTripperFor(auth *coreauth.Auth) http
 // prefix, and no API key or OAuth token on it. Claude Code through the proxy, every subscription out, does not.
 func TestBedrockBackupEndToEnd(t *testing.T) {
 	t.Run("an app's call goes to Bedrock", func(t *testing.T) { bedrockEndToEnd(t, "Anthropic/Python 0.70.0", true) })
+	t.Run("claude -p through the API endpoint goes to Bedrock", func(t *testing.T) {
+		bedrockEndToEnd(t, "claude-cli/2.1.900 (external, sdk-cli)", true)
+	})
 	t.Run("claude -p through the proxy does not", func(t *testing.T) {
 		bedrockEndToEnd(t, "claude-cli/2.1.332 (external, sdk-cli)", false)
 	})
 }
 
 func bedrockEndToEnd(t *testing.T, userAgent string, wantBedrock bool) {
+	forgetClaudeCodeVersions(t)
 	credentialsList := make([]BackendCredential, 0, 2)
 	for index := 1; index <= 2; index++ {
 		opts := writeSyntheticBackendCredential(t, canonicalTestTempDir(t), "selected.json", map[string]any{
@@ -170,5 +174,9 @@ func bedrockEndToEnd(t *testing.T, userAgent string, wantBedrock bool) {
 		if strings.HasPrefix(strings.ToLower(name), "cf-") {
 			t.Fatalf("the tunnel's header %s reached Bedrock", name)
 		}
+	}
+	// Only Claude Code's own requests set the version the pool's usage polls present.
+	if strings.Contains(claudeCodeUserAgent(), "2.1.900") {
+		t.Fatalf("an app's User-Agent set the pool's Claude Code version: %q", claudeCodeUserAgent())
 	}
 }

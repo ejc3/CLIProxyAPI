@@ -668,13 +668,14 @@ claw-master serve claude-primary --next-profile claude-secondary \
   --credit-api-keys env:CLAW_MASTER_CREDIT_API_KEYS --bedrock-region us-east-1
 ```
 
-- **Only `POST /v1/messages` and `POST /v1/messages/count_tokens`** are served there; anything else is a 404.
+- **Only `POST /v1/messages` and `POST /v1/messages/count_tokens`** with a JSON body (`Content-Type: application/json`)
+  are served there; anything else is a 404, 405 or 415.
   An app sets the SDK's base URL to the tunnel's address and whatever API key the SDK insists on (it is dropped).
 - **Its requests never use a subscription.** They go to the credit keys (`--credit-api-keys`, a JSON file or
   `env:VARIABLE` holding `[{"name":"a","key":"sk-ant-...","renews_day":15}]`; the one that renews soonest
   first), then Claude in Amazon Bedrock (`--bedrock-region`, signed with the instance's AWS credentials, only
   for a model Bedrock was checked to serve), then the paid key (`--backup-api-key`). With none able to take
-  the request, the answer is a 429.
+  the request, the answer is a plain 429 naming why (no subscription rate-limit headers).
 - **Claude Code never uses the credit keys or Bedrock.** Through the proxy it keeps the subscriptions and the
   paid key, and a conversation bound to a credit key is refused there. Interactive Claude Code pointed at
   the API listener is refused (its User-Agent names its entrypoint; `sdk-*` entrypoints, as for `claude -p`,

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -628,7 +629,8 @@ func (p *Proxy) forwardInference(w http.ResponseWriter, r *http.Request, path st
 // appAPIClient names the apps' Messages API listener's callers in logs and metrics.
 const appAPIClient = "api"
 
-// handleAppAPI serves the apps' Messages API listener: POST /v1/messages and /v1/messages/count_tokens, on a
+// handleAppAPI serves the apps' Messages API listener: POST /v1/messages and /v1/messages/count_tokens with a JSON
+// body, on a
 // loopback address that an authenticating tunnel leads to (Cloudflare Access with a service token per app). Its
 // requests are API callers, which the credit keys, Bedrock and the paid key serve and no subscription does
 // (withAPICaller). Nothing else is served here: no control routes, no CONNECT.
@@ -651,6 +653,11 @@ func (p *Proxy) handleAppAPI(w http.ResponseWriter, r *http.Request) {
 	if encoding := r.Header.Get("Content-Encoding"); encoding != "" && encoding != "identity" {
 		p.counters.blockedRequests.Add(1)
 		backendTypedError(w, http.StatusUnsupportedMediaType, "invalid_request_error", "inference requires uncompressed JSON")
+		return
+	}
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
+		p.counters.blockedRequests.Add(1)
+		backendTypedError(w, http.StatusUnsupportedMediaType, "invalid_request_error", "inference requires Content-Type: application/json")
 		return
 	}
 	ctx := context.WithValue(withAPICaller(r.Context()), clientCtxKey{}, appAPIClient)

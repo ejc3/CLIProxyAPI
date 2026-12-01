@@ -358,7 +358,39 @@ func TestClaudeCodeNeverContinuesOnCredits(t *testing.T) {
 	commitBackendRouteAttempt(ctx, "credit-soon")
 	releaseBackendRouteAttempt(ctx)
 	auth, err := selector.Pick(withBackendAttempt(t.Context()), "mixed", backendAuthSelectionModel, opts, auths)
-	if auth != nil || err == nil || !strings.Contains(err.Error(), "apps' API endpoint only") {
-		t.Fatalf("Pick() = %v, %v; want a refusal", authID(auth), err)
+	var refusal *backendRefusalError
+	if auth != nil || !errors.As(err, &refusal) || refusal.kind != backendRefusalInvalid || !strings.Contains(err.Error(), "apps' API endpoint only") {
+		t.Fatalf("Pick() = %v, %v; want a 400 refusal: the conversation cannot continue here", authID(auth), err)
+	}
+}
+
+// An app never falls back to a subscription with capacity: with every backup out it gets its own refusal, which is
+// neither the pool's refusal line (the NoAccountAvailable alarm) nor counted in the routing summary.
+func TestAnAppWithEveryBackupOutIsRefusedApartFromThePool(t *testing.T) {
+	logs := captureLogs(t, "info")
+	selector, auths := backupTiersTestSelector(t)
+	liftRejection(selector, "subscription-a")
+	for _, id := range selector.backupIDs {
+		selector.setBackupHealth(id, false, "credit balance too low")
+	}
+	auth, err := selector.Pick(withAPICaller(withBackendAttempt(t.Context())), "mixed", backendAuthSelectionModel, backendAPIBackupTestOptions("app", false), auths)
+	var refusal *backendRefusalError
+	if auth != nil || !errors.As(err, &refusal) || refusal.kind != backendRefusalQuota || !refusal.apiCaller {
+		t.Fatalf("Pick() = %v, %v; want the app's own quota refusal", authID(auth), err)
+	}
+	selector.mu.Lock()
+	refusals := selector.statsLocked().refusals
+	selector.mu.Unlock()
+	if refusals != 0 || strings.Contains(logs.String(), "no inference account could be chosen") || !strings.Contains(logs.String(), "an app's request was refused") {
+		t.Fatalf("refusals=%d logs=%s", refusals, logs.String())
+	}
+	// Healthy backups the core left out of its list (cooled down) end the same way, not in a retryable 529.
+	for _, id := range selector.backupIDs {
+		selector.setBackupHealth(id, true, "test")
+	}
+	selector.setBackupModel("bedrock", "claude-test", true, "test")
+	auth, err = selector.Pick(withAPICaller(withBackendAttempt(t.Context())), "mixed", backendAuthSelectionModel, backendAPIBackupTestOptions("app2", false), auths[:2])
+	if auth != nil || !errors.As(err, &refusal) || refusal.kind != backendRefusalQuota || !refusal.apiCaller {
+		t.Fatalf("Pick() = %v, %v; want the app's own quota refusal", authID(auth), err)
 	}
 }

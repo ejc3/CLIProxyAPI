@@ -808,6 +808,13 @@ func (s *backendSeriesSelector) Pick(ctx context.Context, provider, model string
 	started := time.Now()
 	picked, err := s.pick(ctx, provider, model, opts, auths)
 	sessionID, _ := backendSeriesSessionIDs(opts)
+	if isAPICaller(ctx) {
+		s.noteAPICallerSelection(model, err)
+		if err != nil {
+			noteBackendRefusal(ctx, err)
+		}
+		return picked, err
+	}
 	s.noteSelection(sessionID, model, picked, err, time.Since(started))
 	if err == nil {
 		s.noteLastResortUse(sessionID, picked)
@@ -919,7 +926,7 @@ func (s *backendSeriesSelector) pick(ctx context.Context, provider, model string
 			// Claude Code through the proxy never continues on a credit key or Bedrock, even a conversation bound
 			// there (by a server before this one): that state cannot move, so the request is refused.
 			if state := s.backupLocked(boundID); state != nil && state.inferenceOnly() {
-				return nil, backendRefuse(backendRefusalUnavailable, "this conversation is on "+s.backupDescriptionLocked(boundID)+", which serves the apps' API endpoint only, not Claude Code; start a new conversation")
+				return nil, backendRefuse(backendRefusalInvalid, "this conversation is on "+s.backupDescriptionLocked(boundID)+", which serves the apps' API endpoint only, not Claude Code; start a new conversation")
 			}
 			if bound := backendSeriesAuthByID(auths, s.provider, boundID); bound != nil {
 				// A self-contained request leaves a subscription past its last-resort reserve as soon as a
@@ -1823,7 +1830,9 @@ func newBackendHandler(lifetime context.Context, opts BackendOptions, base *hand
 			}
 		}
 		started := time.Now()
-		noteClaudeCodeUserAgent(c.Request.Header.Get("User-Agent"))
+		if !isAPICaller(c.Request.Context()) {
+			noteClaudeCodeUserAgent(c.Request.Header.Get("User-Agent"))
+		}
 		metered := newMeteredWriter(c.Writer)
 		c.Writer = metered
 		var raw []byte
