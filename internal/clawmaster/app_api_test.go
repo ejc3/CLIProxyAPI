@@ -223,13 +223,37 @@ func TestTheAppAPIListenerDrainsAndCloses(t *testing.T) {
 	}
 	running := make(chan result, 1)
 	go func() {
-		status, body := appAPIDo(t, http.MethodPost, base, json, `{}`)
-		running <- result{status, body}
+		request, err := http.NewRequest(http.MethodPost, base, strings.NewReader(`{}`))
+		if err != nil {
+			running <- result{body: err.Error()}
+			return
+		}
+		request.Header.Set("Content-Type", "application/json")
+		transport := &http.Transport{Proxy: nil}
+		defer transport.CloseIdleConnections()
+		resp, err := (&http.Client{Transport: transport}).Do(request)
+		if err != nil {
+			running <- result{body: err.Error()}
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		got, _ := io.ReadAll(resp.Body)
+		running <- result{resp.StatusCode, string(got)}
 	}()
-	<-entered
+	select {
+	case <-entered:
+	case got := <-running:
+		t.Fatalf("the request to hold ended first: %+v", got)
+	case <-time.After(2 * time.Minute):
+		t.Fatal("hang guard: the request to hold never reached the handler")
+	}
 	drained := make(chan struct{})
 	go func() { proxy.Drain(time.Minute); close(drained) }()
+	guard := time.Now().Add(2 * time.Minute)
 	for !proxy.isDraining() {
+		if time.Now().After(guard) {
+			t.Fatal("hang guard: the proxy never began draining")
+		}
 		runtime.Gosched()
 	}
 	if status, body := appAPIDo(t, http.MethodPost, base, json, `{}`); status != 529 || !strings.Contains(body, "overloaded_error") {

@@ -2,6 +2,7 @@ package clawmaster
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -23,20 +24,23 @@ func isAPICaller(ctx context.Context) bool {
 	return caller
 }
 
-// noteAPICallerSelection logs an app's refused request, once a minute per reason, at info: the routing summary and
-// the "no inference account could be chosen" line (which the NoAccountAvailable alarm counts) are about Claude Code's
-// subscriptions, which an app never uses. Its requests are counted per client ("api") by the request meter.
-func (s *backendSeriesSelector) noteAPICallerSelection(model string, err error) {
-	if err == nil {
-		return
-	}
+// noteAPICallerRefusal logs an app's request that was not served, once a minute per reason, at info. It is kept out
+// of the routing summary's refusals and the "no inference account could be chosen" line (which the NoAccountAvailable
+// alarm counts): those are about Claude Code's subscriptions, which an app never uses. An app's served requests are
+// counted with the pool's (routing.picks, routing.backup_requests) and per client ("api") by the request meter.
+func (s *backendSeriesSelector) noteAPICallerRefusal(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.limiter == nil {
 		s.limiter = newEvery(time.Minute)
 	}
+	message := "an app's request was refused"
+	var refusal *backendRefusalError
+	if errors.As(err, &refusal) && refusal.relayed {
+		message = "an app's request ended with the upstream's error, relayed as sent"
+	}
 	if s.limiter.allow("api-refusal:" + err.Error()) {
-		lg().Info("an app's request was refused", "model", modelLabel(model), "reason", err.Error())
+		lg().Info(message, "reason", err.Error())
 	}
 }
 

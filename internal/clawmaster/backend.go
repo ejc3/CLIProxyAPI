@@ -809,11 +809,12 @@ func (s *backendSeriesSelector) Pick(ctx context.Context, provider, model string
 	picked, err := s.pick(ctx, provider, model, opts, auths)
 	sessionID, _ := backendSeriesSessionIDs(opts)
 	if isAPICaller(ctx) {
-		s.noteAPICallerSelection(model, err)
 		if err != nil {
+			s.noteAPICallerRefusal(err)
 			noteBackendRefusal(ctx, err)
+			return picked, err
 		}
-		return picked, err
+		sessionID = ""
 	}
 	s.noteSelection(sessionID, model, picked, err, time.Since(started))
 	if err == nil {

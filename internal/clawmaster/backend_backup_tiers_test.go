@@ -128,6 +128,13 @@ func TestAPICallersMoveBetweenBackupsAndNeverToASubscription(t *testing.T) {
 	liftRejection(selector, "subscription-a")
 	requireAPICallerPick(t, selector, opts, auths, "credit-late")
 	requireAPICallerPick(t, selector, backendAPIBackupTestOptions("", false), auths, "credit-late")
+	// An app's served requests are counted with the pool's: picks and backup requests.
+	selector.mu.Lock()
+	backup := selector.statsLocked().backup
+	selector.mu.Unlock()
+	if backup != 4 {
+		t.Fatalf("backup requests %d, want the app's 4", backup)
+	}
 }
 
 func TestNextRenewal(t *testing.T) {
