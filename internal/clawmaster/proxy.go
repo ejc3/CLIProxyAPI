@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -44,6 +45,11 @@ type ProxyOptions struct {
 	// It must be a loopback address: whatever can reach it is trusted, so an authenticating tunnel
 	// (cloudflared, an SSH forward) is expected to be the only thing that does.
 	OpenListen string
+	// APIListen, when set, adds a plain-HTTP loopback listener that serves the Messages API itself (POST
+	// /v1/messages and /v1/messages/count_tokens), not a CONNECT proxy, for apps that reach it through an
+	// authenticating tunnel. Its requests are API callers (withAPICaller): the credit keys, Bedrock and the paid
+	// key serve them, never a subscription.
+	APIListen string
 }
 
 // ProxyStats is a best-effort, counter-only diagnostic snapshot. It never
@@ -74,10 +80,12 @@ type proxyCounters struct {
 type Proxy struct {
 	url         string
 	openAddr    string
+	apiAddr     string
 	ctx         context.Context
 	cancel      context.CancelFunc
 	outer       *http.Server
 	inner       *http.Server
+	api         *http.Server // the apps' Messages API listener (APIListen), or nil
 	innerListen *proxyListener
 	transport   *http.Transport
 	tlsConfig   *tls.Config
@@ -111,10 +119,15 @@ func StartProxy(opts ProxyOptions) (*Proxy, error) {
 	if opts.Listen != "" {
 		network, address = "tcp", opts.Listen
 	}
-	var openListener net.Listener
+	var openListener, apiListener net.Listener
 	if opts.OpenListen != "" {
 		if _, _, err := loopbackEndpoint(opts.OpenListen); err != nil {
 			return nil, fmt.Errorf("the open listener: %w", err)
+		}
+	}
+	if opts.APIListen != "" {
+		if _, _, err := loopbackEndpoint(opts.APIListen); err != nil {
+			return nil, fmt.Errorf("the API listener: %w", err)
 		}
 	}
 	rawListener, err := net.Listen(network, address)
@@ -126,6 +139,16 @@ func StartProxy(opts ProxyOptions) (*Proxy, error) {
 		if err != nil {
 			_ = rawListener.Close()
 			return nil, errors.New("cannot bind the open loopback listener")
+		}
+	}
+	if opts.APIListen != "" {
+		apiListener, err = net.Listen("tcp", opts.APIListen)
+		if err != nil {
+			_ = rawListener.Close()
+			if openListener != nil {
+				_ = openListener.Close()
+			}
+			return nil, errors.New("cannot bind the API loopback listener")
 		}
 	}
 	listener := tls.NewListener(rawListener, &tls.Config{
@@ -195,8 +218,14 @@ func StartProxy(opts ProxyOptions) (*Proxy, error) {
 		p.wg.Add(1)
 		go func() { defer p.wg.Done(); _ = p.outer.Serve(openListener) }()
 	}
+	if apiListener != nil {
+		p.apiAddr = apiListener.Addr().String()
+		p.api = &http.Server{Handler: p.ownedHandler(p.handleAppAPI), BaseContext: baseContext, ErrorLog: log.New(io.Discard, "", 0)}
+		p.wg.Add(1)
+		go func() { defer p.wg.Done(); _ = p.api.Serve(apiListener) }()
+	}
 	go func() { defer p.wg.Done(); _ = p.inner.Serve(p.innerListen) }()
-	lg().Info("proxy listening", "addr", p.Addr(), "open_loopback_addr", p.openAddr)
+	lg().Info("proxy listening", "addr", p.Addr(), "open_loopback_addr", p.openAddr, "api_loopback_addr", p.apiAddr)
 	registerStateSource(p)
 	return p, nil
 }
@@ -206,6 +235,9 @@ func (p *Proxy) URL() string { return p.url }
 
 // OpenAddr is the plain loopback listener's address, or "" when there is none.
 func (p *Proxy) OpenAddr() string { return p.openAddr }
+
+// APIAddr is the apps' Messages API listener's address, or "" when there is none.
+func (p *Proxy) APIAddr() string { return p.apiAddr }
 
 // Addr is the address the proxy listens on.
 func (p *Proxy) Addr() string { return strings.TrimPrefix(p.url, "https://") }
@@ -289,6 +321,9 @@ func (p *Proxy) Drain(timeout time.Duration) {
 		// the old server, which did not know a subscription the new one had just added, sent 30 requests to an
 		// API-key backup with no credit while the new server had capacity.
 		p.inner.SetKeepAlivesEnabled(false)
+		if p.api != nil {
+			p.api.SetKeepAlivesEnabled(false)
+		}
 	}
 	running := p.running.Load()
 	if running == 0 && !balanced {
@@ -339,6 +374,9 @@ func (p *Proxy) Close() error {
 		_ = p.outer.Close()
 		_ = p.innerListen.Close()
 		_ = p.inner.Close()
+		if p.api != nil {
+			_ = p.api.Close()
+		}
 		for _, conn := range connections {
 			_ = conn.Close()
 		}
@@ -547,29 +585,7 @@ func (p *Proxy) handleAPI(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "inference requires uncompressed JSON", http.StatusUnsupportedMediaType)
 			return
 		}
-		// Construct a fresh request, not a clone. In particular, master bearer,
-		// cookies, API keys, account IDs, URL queries and TLS identity are not
-		// part of the selected inference account's request. The backend preserves
-		// native content, while its executor replaces account/device identity and
-		// owns the selected subscription's login.
-		request, errRequest := http.NewRequestWithContext(r.Context(), http.MethodPost, path, r.Body)
-		if errRequest != nil {
-			p.counters.blockedRequests.Add(1)
-			http.Error(w, "invalid inference request", http.StatusBadRequest)
-			return
-		}
-		request.ContentLength = r.ContentLength
-		request.Header = coreexecutor.NativeClaudeProtocolHeaders(r.Header)
-		request.Header.Set("Content-Type", "application/json")
-		request = request.WithContext(coreexecutor.WithNativeClaudeProtocolHeaders(request.Context(), request.Header))
-		if !p.beginInference() {
-			p.counters.blockedRequests.Add(1)
-			writeProxyRestarting(w)
-			return
-		}
-		defer p.endInference()
-		p.counters.inferenceRequests.Add(1)
-		p.inference.ServeHTTP(w, request)
+		p.forwardInference(w, r, path, coreexecutor.NativeClaudeProtocolHeaders(r.Header))
 		return
 	}
 	// Everything else goes to Anthropic unchanged, on the session's own login: exactly what Claude Code does
@@ -583,6 +599,83 @@ func (p *Proxy) handleAPI(w http.ResponseWriter, r *http.Request) {
 	p.counters.controlRequests.Add(1)
 	observeControl(r)
 	p.control.ServeHTTP(w, r)
+}
+
+// forwardInference hands an inference request to the backend. It constructs a fresh request, not a clone. In
+// particular, master bearer, cookies, API keys, account IDs, URL queries and TLS identity are not part of the
+// selected inference account's request. The backend preserves native content, while its executor replaces
+// account/device identity and owns the selected account's login.
+func (p *Proxy) forwardInference(w http.ResponseWriter, r *http.Request, path string, header http.Header) {
+	request, errRequest := http.NewRequestWithContext(r.Context(), http.MethodPost, path, r.Body)
+	if errRequest != nil {
+		p.counters.blockedRequests.Add(1)
+		http.Error(w, "invalid inference request", http.StatusBadRequest)
+		return
+	}
+	request.ContentLength = r.ContentLength
+	request.Header = header
+	request.Header.Set("Content-Type", "application/json")
+	request = request.WithContext(coreexecutor.WithNativeClaudeProtocolHeaders(request.Context(), request.Header))
+	if !p.beginInference() {
+		p.counters.blockedRequests.Add(1)
+		writeProxyRestarting(w)
+		return
+	}
+	defer p.endInference()
+	p.counters.inferenceRequests.Add(1)
+	p.inference.ServeHTTP(w, request)
+}
+
+// appAPIClient names the apps' Messages API listener's callers in logs and metrics.
+const appAPIClient = "api"
+
+// handleAppAPI serves the apps' Messages API listener: POST /v1/messages and /v1/messages/count_tokens with a JSON
+// body, on a
+// loopback address that an authenticating tunnel leads to (Cloudflare Access with a service token per app). Its
+// requests are API callers, which the credit keys, Bedrock and the paid key serve and no subscription does
+// (withAPICaller). Nothing else is served here: no control routes, no CONNECT.
+func (p *Proxy) handleAppAPI(w http.ResponseWriter, r *http.Request) {
+	if p.isDraining() {
+		w.Header().Set("Connection", "close")
+	}
+	p.counters.apiRequests.Add(1)
+	path := r.URL.Path
+	if r.URL.IsAbs() || !proxyCanonicalPath(r.URL) || path != "/v1/messages" && path != "/v1/messages/count_tokens" {
+		p.counters.blockedRequests.Add(1)
+		backendTypedError(w, http.StatusNotFound, "not_found_error", "this endpoint serves POST /v1/messages and /v1/messages/count_tokens only")
+		return
+	}
+	if r.Method != http.MethodPost {
+		p.counters.blockedRequests.Add(1)
+		backendTypedError(w, http.StatusMethodNotAllowed, "invalid_request_error", "inference requires POST")
+		return
+	}
+	if encoding := r.Header.Get("Content-Encoding"); encoding != "" && encoding != "identity" {
+		p.counters.blockedRequests.Add(1)
+		backendTypedError(w, http.StatusUnsupportedMediaType, "invalid_request_error", "inference requires uncompressed JSON")
+		return
+	}
+	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
+		p.counters.blockedRequests.Add(1)
+		backendTypedError(w, http.StatusUnsupportedMediaType, "invalid_request_error", "inference requires Content-Type: application/json")
+		return
+	}
+	ctx := context.WithValue(withAPICaller(r.Context()), clientCtxKey{}, appAPIClient)
+	p.forwardInference(w, r.WithContext(ctx), path, appAPIHeaders(r.Header))
+}
+
+// appAPIHeaders are an app's request headers as they go upstream: the native ones (no credential, no account
+// identity, no hop-by-hop header) without what the tunnel added. Cloudflare's own headers (Cf-Access-Jwt-Assertion,
+// the service token's Cf-Access-Client-Id and Cf-Access-Client-Secret, Cf-Connecting-Ip, Cf-Ray) and Cdn-Loop and
+// True-Client-Ip belong to this hop, not to Anthropic or Bedrock.
+func appAPIHeaders(src http.Header) http.Header {
+	header := coreexecutor.NativeClaudeProtocolHeaders(src)
+	for name := range header {
+		if lower := strings.ToLower(name); strings.HasPrefix(lower, "cf-") || lower == "cdn-loop" || lower == "true-client-ip" {
+			delete(header, name)
+		}
+	}
+	return header
 }
 
 // proxyListedRoute: routes reviewed as Claude Code control traffic (proxyControlPath, the legacy Remote

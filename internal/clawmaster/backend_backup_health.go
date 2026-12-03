@@ -59,8 +59,8 @@ type BackendBackup struct {
 
 func (b BackendBackup) bedrock() bool { return b.BedrockRegion != "" }
 
-// inferenceOnly: the credit keys and Bedrock take inference calls only, never interactive Claude Code
-// (interactiveClaudeCode). API credits cover the API, the Agent SDK and `claude -p`, not Claude Code; Claude Code keeps
+// inferenceOnly: the credit keys and Bedrock serve API callers only (isAPICaller: the apps' Messages API listener),
+// never Claude Code through the proxy. API credits cover the API and the Agent SDK, not Claude Code; Claude Code keeps
 // the subscriptions and the paid key.
 func (b BackendBackup) inferenceOnly() bool { return b.RenewsDay > 0 || b.bedrock() }
 
@@ -70,9 +70,10 @@ var claudeCodeEntrypoint = regexp.MustCompile(`^claude-cli/\S+ \(external, ([^,)
 // interactiveClaudeCode: the request comes from Claude Code as a person uses it (entrypoint cli, an IDE, the desktop
 // app), not from an SDK running it (sdk-ts, sdk-py, sdk-cli for `claude -p`) or any other API caller. Claude Code's
 // other headless entrypoints (claude-code-github-action, mcp, remote) count as Claude Code too: the credits' terms
-// count the GitHub Action as Claude Code usage. Limits: the entrypoint is what the client says. An interactive claude
-// started inside an SDK run inherits its sdk-* entrypoint, and a caller that sends no Claude Code User-Agent counts
-// as inference.
+// count the GitHub Action as Claude Code usage. The apps' API endpoint refuses it (pickForAPICallerLocked), so the
+// endpoint cannot run Claude Code on the credits. Limits: the entrypoint is what the client says. An interactive
+// claude started inside an SDK run inherits its sdk-* entrypoint, and a caller that sends no Claude Code User-Agent
+// counts as an app.
 func interactiveClaudeCode(headers http.Header) bool {
 	match := claudeCodeEntrypoint.FindStringSubmatch(headers.Get("User-Agent"))
 	return match != nil && !strings.HasPrefix(strings.TrimSpace(match[1]), "sdk-")
@@ -254,15 +255,15 @@ func (s *backendSeriesSelector) backupOrderLocked(now time.Time) []string {
 	return order
 }
 
-// usableBackupsLocked are the backups in order that can take a request for model; for interactive Claude Code only
-// those that are not inferenceOnly. Bedrock takes only a model it
+// usableBackupsLocked are the backups in order that can take a request for model; for a request through the proxy
+// (not apiCaller) only those that are not inferenceOnly. Bedrock takes only a model it
 // was checked to serve; a model not checked yet is queued for a check and skipped this once.
-func (s *backendSeriesSelector) usableBackupsLocked(model string, claudeCode bool) []string {
+func (s *backendSeriesSelector) usableBackupsLocked(model string, apiCaller bool) []string {
 	key := backendBlockedModelKey(model)
 	var usable []string
 	for _, id := range s.backupOrderLocked(s.now()) {
 		state := s.backupLocked(id)
-		if state.unavailable || claudeCode && state.inferenceOnly() {
+		if state.unavailable || !apiCaller && state.inferenceOnly() {
 			continue
 		}
 		if state.bedrock() {

@@ -25,6 +25,10 @@ type ServeOptions struct {
 	// loopback address (e.g. 127.0.0.1:8444), for clients that arrive through an authenticating
 	// tunnel. Whatever can reach that address is trusted.
 	OpenLoopback string
+	// APILoopback, when set, also serves the Messages API itself for apps, plain HTTP on this loopback address
+	// (e.g. 127.0.0.1:8445), behind an authenticating tunnel. Only the credit keys, Bedrock and the paid key serve
+	// it, never a subscription; Claude Code through the proxy never uses the credit keys or Bedrock.
+	APILoopback string
 	// SnapshotInterval is how often the quota and proxy summaries are logged (default 5 minutes).
 	SnapshotInterval time.Duration
 	// DrainTimeout is how long a stopping server lets running requests finish before it cancels
@@ -49,6 +53,19 @@ func Serve(ctx context.Context, profiles []Profile, opts ServeOptions) error {
 			return fmt.Errorf("--open-loopback: %w", err)
 		}
 	}
+	if opts.APILoopback != "" {
+		if _, _, err := loopbackEndpoint(opts.APILoopback); err != nil {
+			return fmt.Errorf("--api-loopback: %w", err)
+		}
+	}
+	if opts.APILoopback == "" {
+		for _, b := range opts.Backups {
+			if b.inferenceOnly() {
+				lg().Warn("the credit keys and Bedrock serve only the apps' API endpoint, and --api-loopback is not set: nothing will use them", "backup", b.Name)
+				break
+			}
+		}
+	}
 	certs, err := loadOrCreatePersistentCertificate(opts.StateDir, serverNames(ip))
 	if err != nil {
 		return err
@@ -62,19 +79,22 @@ func Serve(ctx context.Context, profiles []Profile, opts ServeOptions) error {
 		return errors.New("cannot start the inference backend; check the profiles")
 	}
 	defer func() { _ = backend.Close() }()
-	proxy, err := startServerProxy(certs, opts.Listen, opts.OpenLoopback, backend.Handler())
+	proxy, err := startServerProxy(certs, opts.Listen, opts.OpenLoopback, opts.APILoopback, backend.Handler())
 	if err != nil {
 		return err
 	}
 	defer func() { _ = proxy.Close() }()
 	proxy.setBalanced(opts.Balanced)
-	lg().Info("claw-master server started", "listen", proxy.Addr(), "open_loopback", proxy.OpenAddr(), "api_backup", opts.BackupAPIKey != "", "backups", len(opts.Backups), "balanced", opts.Balanced)
+	lg().Info("claw-master server started", "listen", proxy.Addr(), "open_loopback", proxy.OpenAddr(), "api_loopback", proxy.APIAddr(), "api_backup", opts.BackupAPIKey != "", "backups", len(opts.Backups), "balanced", opts.Balanced)
 	summaryDone := startProxySummary(ctx, proxy, opts.SnapshotInterval)
 	defer func() { <-summaryDone; lg().Info("claw-master server stopped") }()
 	if opts.Out != nil {
 		fmt.Fprintf(opts.Out, "claw-master serving on %s; clients trust %s\n", proxy.Addr(), certs.caPath)
 		if proxy.OpenAddr() != "" {
 			fmt.Fprintf(opts.Out, "claw-master also serving WITHOUT client certificates on %s (loopback only): put an authenticating tunnel in front of it\n", proxy.OpenAddr())
+		}
+		if proxy.APIAddr() != "" {
+			fmt.Fprintf(opts.Out, "claw-master also serving the Messages API for apps on %s (loopback only, credit keys and Bedrock only): put an authenticating tunnel in front of it\n", proxy.APIAddr())
 		}
 	}
 	<-ctx.Done()
@@ -106,11 +126,11 @@ func serverNames(listen net.IP) []net.IP {
 	return []net.IP{listen, loopback}
 }
 
-func startServerProxy(certs *processCertificate, listen, openLoopback string, inference http.Handler) (*Proxy, error) {
+func startServerProxy(certs *processCertificate, listen, openLoopback, apiLoopback string, inference http.Handler) (*Proxy, error) {
 	return StartProxy(ProxyOptions{
 		GetCertificate: certs.getCertificate, Inference: inference,
 		ProxyCertificate: certs.proxyServerCertificate, ClientCAs: certs.clientPool(), Listen: listen,
-		OpenListen: openLoopback,
+		OpenListen: openLoopback, APIListen: apiLoopback,
 	})
 }
 

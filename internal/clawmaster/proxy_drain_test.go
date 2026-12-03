@@ -24,7 +24,7 @@ func startDrainServer(t *testing.T, inference http.HandlerFunc) (*Proxy, *http.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	proxy, err := startServerProxy(certs, "127.0.0.1:0", "", inference)
+	proxy, err := startServerProxy(certs, "127.0.0.1:0", "", "", inference)
 	if err != nil {
 		t.Fatal(err)
 	}

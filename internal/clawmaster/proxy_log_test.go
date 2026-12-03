@@ -28,7 +28,7 @@ func startNamedServer(t *testing.T, withOpen bool) (stateDir string, certs *proc
 	if withOpen {
 		open = "127.0.0.1:0"
 	}
-	proxy, err = startServerProxy(certs, "127.0.0.1:0", open, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	proxy, err = startServerProxy(certs, "127.0.0.1:0", open, "", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		lock.Lock()
 		names = append(names, clientFromContext(r.Context()))
 		lock.Unlock()

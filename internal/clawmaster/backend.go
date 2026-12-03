@@ -808,6 +808,14 @@ func (s *backendSeriesSelector) Pick(ctx context.Context, provider, model string
 	started := time.Now()
 	picked, err := s.pick(ctx, provider, model, opts, auths)
 	sessionID, _ := backendSeriesSessionIDs(opts)
+	if isAPICaller(ctx) {
+		if err != nil {
+			s.noteAPICallerRefusal(err)
+			noteBackendRefusal(ctx, err)
+			return picked, err
+		}
+		sessionID = ""
+	}
 	s.noteSelection(sessionID, model, picked, err, time.Since(started))
 	if err == nil {
 		s.noteLastResortUse(sessionID, picked)
@@ -854,13 +862,16 @@ func (s *backendSeriesSelector) pick(ctx context.Context, provider, model string
 		}
 		return nil, backendRefuse(backendRefusalUnavailable, "inference failed before this retry; not replaying the request on another account")
 	}
+	if isAPICaller(ctx) {
+		return s.pickForAPICallerLocked(ctx, model, availabilityModel, opts, auths)
+	}
 	// A paid API credential is not subscription capacity: do not use it to
 	// bypass the ten-percent reserve or an ordinary provider/request failure.
 	if switchable && len(s.backupIDs) > 0 && s.subscriptionsExhaustedLocked() {
 		// The first that the core will also hand the request to: one it has cooled down (a 429 or a 5xx) is
 		// passed over for the next, not allowed to block the rest.
 		var lastErr error
-		for _, id := range s.usableBackupsLocked(availabilityModel, interactiveClaudeCode(opts.Headers)) {
+		for _, id := range s.usableBackupsLocked(availabilityModel, false) {
 			picked, bound, err := s.pickBackupLocked(ctx, id, model, opts, auths, sessionID)
 			if err == nil || bound {
 				// A failure to record the conversation's route is not the backup's: it is not retried elsewhere.
@@ -913,10 +924,10 @@ func (s *backendSeriesSelector) pick(ctx context.Context, provider, model string
 				}
 				return picked, err
 			}
-			// Interactive Claude Code never continues on a credit key or Bedrock, even a conversation that began
-			// there headless and carries state bound to it: that state cannot move, so the request is refused.
-			if state := s.backupLocked(boundID); state != nil && state.inferenceOnly() && interactiveClaudeCode(opts.Headers) {
-				return nil, backendRefuse(backendRefusalUnavailable, "this conversation is on "+s.backupDescriptionLocked(boundID)+", which serves inference calls only, not interactive Claude Code; start a new conversation")
+			// Claude Code through the proxy never continues on a credit key or Bedrock, even a conversation bound
+			// there (by a server before this one): that state cannot move, so the request is refused.
+			if state := s.backupLocked(boundID); state != nil && state.inferenceOnly() {
+				return nil, backendRefuse(backendRefusalInvalid, "this conversation is on "+s.backupDescriptionLocked(boundID)+", which serves the apps' API endpoint only, not Claude Code; start a new conversation")
 			}
 			if bound := backendSeriesAuthByID(auths, s.provider, boundID); bound != nil {
 				// A self-contained request leaves a subscription past its last-resort reserve as soon as a
@@ -1117,7 +1128,7 @@ func (s *backendSeriesSelector) pickBackupLocked(ctx context.Context, backupID, 
 	if s.limiter == nil {
 		s.limiter = newEvery(time.Minute)
 	}
-	if name := s.backupNameLocked(backupID); s.limiter.allow("backup:" + name) {
+	if name := s.backupNameLocked(backupID); !isAPICaller(ctx) && s.limiter.allow("backup:"+name) {
 		lg().Warn("every subscription is rate limited by Anthropic"+s.reservedNoteLocked()+": using "+s.backupDescriptionLocked(backupID), "backup", name, "session", sessionTag(sessionID))
 	}
 	return picked, true, nil
@@ -1820,7 +1831,9 @@ func newBackendHandler(lifetime context.Context, opts BackendOptions, base *hand
 			}
 		}
 		started := time.Now()
-		noteClaudeCodeUserAgent(c.Request.Header.Get("User-Agent"))
+		if !isAPICaller(c.Request.Context()) {
+			noteClaudeCodeUserAgent(c.Request.Header.Get("User-Agent"))
+		}
 		metered := newMeteredWriter(c.Writer)
 		c.Writer = metered
 		var raw []byte
