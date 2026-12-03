@@ -18,7 +18,7 @@ func backendQuotaPollFixture(t *testing.T) (*coreauth.Manager, *backendSeriesSel
 	t.Helper()
 	now := time.Date(2026, time.October, 1, 12, 0, 0, 0, time.UTC)
 	selector := &backendSeriesSelector{
-		authIDs: []string{"poll-a", "poll-b"}, backupAuthID: "poll-api", provider: "claude",
+		authIDs: []string{"poll-a", "poll-b"}, backupIDs: []string{"poll-api"}, provider: "claude",
 		now: func() time.Time { return now },
 	}
 	t.Cleanup(selector.Stop)
@@ -29,7 +29,7 @@ func backendQuotaPollFixture(t *testing.T) (*coreauth.Manager, *backendSeriesSel
 			Attributes: map[string]string{coreauth.AttributeAuthKind: coreauth.AuthKindOAuth, coreauth.AttributeRuntimeOnly: "true"},
 			Metadata:   map[string]any{"access_token": "test-access-token", "expired": "2099-01-01T00:00:00Z"},
 		}
-		if id == selector.backupAuthID {
+		if id == selector.backupIDs[0] {
 			auth.Attributes[coreauth.AttributeAuthKind] = coreauth.AuthKindAPIKey
 			auth.Attributes[coreauth.AttributeAPIKey] = "test-api-key"
 		}
@@ -54,7 +54,7 @@ func backendQuotaPollSnapshot(selector *backendSeriesSelector, authID string) ba
 
 func TestBackendQuotaPollingRetriesStartupFailureForAllSubscriptionsOnly(t *testing.T) {
 	manager, selector, now := backendQuotaPollFixture(t)
-	ids := append(append([]string(nil), selector.authIDs...), selector.backupAuthID, "missing")
+	ids := append(append([]string(nil), selector.authIDs...), selector.backupIDs[0], "missing")
 	var mu sync.Mutex
 	calls := make(map[string]int)
 	startup := true
@@ -261,10 +261,10 @@ func TestBackendQuotaPollCannotOverwriteNewerInferenceObservation(t *testing.T) 
 func TestBackendQuotaPollRechargeReturnsCleanAPIWorkToSubscription(t *testing.T) {
 	manager, selector, now := backendQuotaPollFixture(t)
 	auths := make([]*coreauth.Auth, 0, 3)
-	for _, id := range append(append([]string(nil), selector.authIDs...), selector.backupAuthID) {
+	for _, id := range append(append([]string(nil), selector.authIDs...), selector.backupIDs[0]) {
 		auth, _ := manager.GetByID(id)
 		auths = append(auths, auth)
-		if id != selector.backupAuthID {
+		if id != selector.backupIDs[0] {
 			exhaustByAnthropic(selector, id, now.Add(24*time.Hour))
 		}
 	}

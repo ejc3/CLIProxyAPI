@@ -20,7 +20,7 @@ func (s *backendSeriesSelector) fablePollRevision(authID string) uint64 {
 
 // observePolledFable records a polled Fable allowance, unless headers newer than the poll's start came in.
 func (s *backendSeriesSelector) observePolledFable(authID string, quota ClaudeFableQuota, revision uint64) bool {
-	if strings.TrimSpace(authID) == "" || authID == s.backupAuthID {
+	if strings.TrimSpace(authID) == "" || s.isBackup(authID) {
 		return false
 	}
 	s.mu.Lock()
@@ -39,7 +39,7 @@ func (s *backendSeriesSelector) observePolledFable(authID string, quota ClaudeFa
 
 // observeFableHeaders records the Fable allowance a response reported.
 func (s *backendSeriesSelector) observeFableHeaders(authID string, quota ClaudeFableQuota) {
-	if strings.TrimSpace(authID) == "" || authID == s.backupAuthID || quota.ResetsAt.IsZero() {
+	if strings.TrimSpace(authID) == "" || s.isBackup(authID) || quota.ResetsAt.IsZero() {
 		return
 	}
 	s.mu.Lock()
@@ -98,7 +98,7 @@ func (s *backendSeriesSelector) fableNowLocked(authID string, now time.Time) (qu
 // observeFableRejection holds a subscription back from Fable requests until its Fable allowance resets.
 // Nothing else changes: the subscription keeps serving every other model.
 func (s *backendSeriesSelector) observeFableRejection(authID string, headers http.Header) {
-	if strings.TrimSpace(authID) == "" || authID == s.backupAuthID {
+	if strings.TrimSpace(authID) == "" || s.isBackup(authID) {
 		return
 	}
 	s.mu.Lock()
@@ -167,7 +167,7 @@ const (
 // five-hour window are open, by the pool's figures and those of headers (a 429's), no header names
 // the week or the five-hour window as rejected, and none says the unified limit or Fable is still allowed.
 func (s *backendSeriesSelector) fableUsedUpWithWeekOpen(authID string, headers http.Header) bool {
-	if strings.TrimSpace(authID) == "" || authID == s.backupAuthID || sharedWindowRejectedHeaders(headers) || fableStillAllowedHeaders(headers) {
+	if strings.TrimSpace(authID) == "" || s.isBackup(authID) || sharedWindowRejectedHeaders(headers) || fableStillAllowedHeaders(headers) {
 		return false
 	}
 	s.mu.Lock()
@@ -202,7 +202,7 @@ func (s *backendSeriesSelector) fableUsedUpWithWeekOpen(authID string, headers h
 // noteFable429 logs, at most once an hour per subscription, the rate-limit headers of a 429 Anthropic sent
 // a Fable request and which hold followed, so the header test can be checked against what Anthropic sends.
 func (s *backendSeriesSelector) noteFable429(authID string, headers http.Header, fableOnly bool) {
-	if strings.TrimSpace(authID) == "" || authID == s.backupAuthID {
+	if strings.TrimSpace(authID) == "" || s.isBackup(authID) {
 		return
 	}
 	s.mu.Lock()

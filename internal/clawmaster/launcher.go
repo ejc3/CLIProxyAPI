@@ -44,8 +44,10 @@ func LaunchProfilesWithDiagnostics(ctx context.Context, profiles []Profile, args
 type LaunchOptions struct {
 	BackupAPIKey    string
 	BackupAPIKeyEnv string
-	ModelMap        map[string]string
-	Diagnostics     io.Writer
+	// Backups come before the paid key: the API keys with monthly credits, then Bedrock (BackendBackup).
+	Backups     []BackendBackup
+	ModelMap    map[string]string
+	Diagnostics io.Writer
 	// SnapshotInterval is how often the quota snapshot is logged (default 5 minutes, negative: never).
 	SnapshotInterval time.Duration
 }
@@ -197,7 +199,7 @@ func plainUpstream(address string) upstreamDialer {
 
 // newInferenceBackend opens the profiles as one backend: a single profile, or a quota-aware series.
 func newInferenceBackend(ctx context.Context, profiles []Profile, opts LaunchOptions) (*Backend, error) {
-	if len(profiles) == 1 && opts.BackupAPIKey == "" {
+	if len(profiles) == 1 && opts.BackupAPIKey == "" && len(opts.Backups) == 0 {
 		profile := profiles[0]
 		return NewBackend(ctx, BackendOptions{AuthDir: profile.AuthDir, Provider: profile.Provider, AuthID: profile.AuthID, UseRequestModel: true, ModelMap: opts.ModelMap, Name: profile.Name})
 	}
@@ -205,7 +207,7 @@ func newInferenceBackend(ctx context.Context, profiles []Profile, opts LaunchOpt
 	for _, profile := range profiles {
 		credentials = append(credentials, BackendCredential{AuthDir: profile.AuthDir, Provider: profile.Provider, AuthID: profile.AuthID, Name: profile.Name})
 	}
-	return NewBackendSeries(ctx, BackendSeriesOptions{Credentials: credentials, BackupAPIKey: opts.BackupAPIKey, CheckBackupCredit: true, ModelMap: opts.ModelMap, SnapshotInterval: opts.SnapshotInterval})
+	return NewBackendSeries(ctx, BackendSeriesOptions{Credentials: credentials, BackupAPIKey: opts.BackupAPIKey, Backups: opts.Backups, CheckBackupCredit: true, ModelMap: opts.ModelMap, SnapshotInterval: opts.SnapshotInterval})
 }
 
 // runNativeChild runs the native Claude with its prepared environment and returns its exit code.

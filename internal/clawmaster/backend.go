@@ -71,11 +71,15 @@ type BackendCredential struct {
 type BackendSeriesOptions struct {
 	Credentials  []BackendCredential
 	QuotaRequest ClaudeQuotaRequestFunc
+	// BackupAPIKey is the paid API key, the last backup.
 	BackupAPIKey string
-	ModelMap     map[string]string
+	// Backups are the API keys with monthly credits and Claude in Amazon Bedrock, tried before the paid key
+	// (BackendBackup).
+	Backups  []BackendBackup
+	ModelMap map[string]string
 	// SnapshotInterval is how often the quota snapshot is logged (default 5 minutes, negative: never).
 	SnapshotInterval time.Duration
-	// CheckBackupCredit turns on the periodic check that the API-key backup can pay (a token count with its key, at
+	// CheckBackupCredit turns on the periodic checks that each backup can take work (a token count with its key, at
 	// start and every 5 minutes; backend_backup_health.go). Off, a backup refused for credit is still marked
 	// unavailable by the passive check. The launcher turns it on; a backend built in a test makes no such call.
 	CheckBackupCredit bool
@@ -83,6 +87,7 @@ type BackendSeriesOptions struct {
 
 type backendRoutingOptions struct {
 	backupAPIKey      string
+	backups           []BackendBackup
 	modelMap          map[string]string
 	snapshotInterval  time.Duration
 	checkBackupCredit bool
@@ -100,7 +105,7 @@ type Backend struct {
 	authIDs        []string
 	seriesSelector *backendSeriesSelector
 	quotaPollDone  <-chan struct{}
-	backupDone     <-chan struct{} // the API-key backup's periodic credit check
+	backupDone     []<-chan struct{} // each backup's periodic check
 	observeDone    <-chan struct{}
 	stores         []*backendStore
 	cancel         context.CancelFunc
@@ -116,13 +121,13 @@ func NewBackend(ctx context.Context, opts BackendOptions) (*Backend, error) {
 // NewBackendSeries loads a quota-aware set of profiles. The caller must hold
 // every profile lock until Close completes.
 func NewBackendSeries(ctx context.Context, opts BackendSeriesOptions) (*Backend, error) {
-	if len(opts.Credentials) == 0 || len(opts.Credentials) < 2 && strings.TrimSpace(opts.BackupAPIKey) == "" {
-		return nil, errors.New("ordered inference requires two profiles or one profile with an API-key backup")
+	if len(opts.Credentials) == 0 || len(opts.Credentials) < 2 && strings.TrimSpace(opts.BackupAPIKey) == "" && len(opts.Backups) == 0 {
+		return nil, errors.New("ordered inference requires two profiles or one profile with a backup")
 	}
 	if opts.Credentials[0].Provider != "claude" {
 		return nil, errors.New("ordered inference currently supports Claude profiles only")
 	}
-	return newBackend(ctx, opts.Credentials, "", true, false, opts.QuotaRequest, backendRoutingOptions{backupAPIKey: opts.BackupAPIKey, checkBackupCredit: opts.CheckBackupCredit, modelMap: opts.ModelMap, snapshotInterval: opts.SnapshotInterval})
+	return newBackend(ctx, opts.Credentials, "", true, false, opts.QuotaRequest, backendRoutingOptions{backupAPIKey: opts.BackupAPIKey, backups: opts.Backups, checkBackupCredit: opts.CheckBackupCredit, modelMap: opts.ModelMap, snapshotInterval: opts.SnapshotInterval})
 }
 
 func newBackend(ctx context.Context, credentials []BackendCredential, modelName string, useRequestModel, pinSingle bool, quotaRequest ClaudeQuotaRequestFunc, routing backendRoutingOptions) (*Backend, error) {
@@ -136,11 +141,9 @@ func newBackend(ctx context.Context, credentials []BackendCredential, modelName 
 		return nil, errors.New("backend requires an inference profile")
 	}
 	provider := credentials[0].Provider
-	backupAPIKey := strings.TrimSpace(routing.backupAPIKey)
-	for _, char := range backupAPIKey {
-		if char <= ' ' || char >= 127 {
-			return nil, errors.New("API-key backup must be a nonempty HTTP credential")
-		}
+	backups, err := backendBackups(routing.backups, routing.backupAPIKey)
+	if err != nil {
+		return nil, err
 	}
 	modelMap := make(map[string]string, len(routing.modelMap))
 	for incoming, target := range routing.modelMap {
@@ -149,9 +152,9 @@ func newBackend(ctx context.Context, credentials []BackendCredential, modelName 
 		}
 		modelMap[incoming] = target
 	}
-	models, err := backendModels(BackendOptions{Provider: provider, Model: modelName, UseRequestModel: useRequestModel})
-	if err != nil {
-		return nil, err
+	models, errModels := backendModels(BackendOptions{Provider: provider, Model: modelName, UseRequestModel: useRequestModel})
+	if errModels != nil {
+		return nil, errModels
 	}
 
 	instanceID := backendRuntimeSequence.Add(1)
@@ -195,19 +198,30 @@ func newBackend(ctx context.Context, credentials []BackendCredential, modelName 
 	}
 
 	subscriptionAuthIDs := append([]string(nil), authIDs...)
-	backupAuthID := ""
-	if backupAPIKey != "" {
-		backupAuthID = fmt.Sprintf("claw-master-%d-api-backup", instanceID)
+	backupIDs := make([]string, 0, len(backups))
+	backupOrigins := make(map[string]string, len(backups))
+	bedrockAuthID, bedrockRegion := "", ""
+	for i, backup := range backups {
+		id := fmt.Sprintf("claw-master-%d-api-backup", instanceID)
+		if i > 0 {
+			id = fmt.Sprintf("claw-master-%d-backup-%d", instanceID, i+1)
+		}
+		key, origin := backup.APIKey, "api:"+backendSessionHash(backup.APIKey)
+		if backup.bedrock() {
+			key, origin, bedrockAuthID, bedrockRegion = bedrockPlaceholderKey, "api:"+backendSessionHash("bedrock:"+backup.BedrockRegion), id, backup.BedrockRegion
+		}
 		loaded = append(loaded, &coreauth.Auth{
-			ID: backupAuthID, Provider: provider, Status: coreauth.StatusActive,
+			ID: id, Provider: provider, Status: coreauth.StatusActive,
 			Attributes: map[string]string{
 				coreauth.AttributeAuthKind:    coreauth.AuthKindAPIKey,
-				coreauth.AttributeAPIKey:      backupAPIKey,
+				coreauth.AttributeAPIKey:      key,
 				coreauth.AttributeRuntimeOnly: "true",
 			},
 			Metadata: map[string]any{"request_retry": 0, "disable_cooling": false, "cloak_mode": "never"},
 		})
-		authIDs = append(authIDs, backupAuthID)
+		authIDs = append(authIDs, id)
+		backupIDs = append(backupIDs, id)
+		backupOrigins[id] = origin
 	}
 	store := newBackendStoreSet(stores)
 	var selector coreauth.Selector
@@ -217,8 +231,15 @@ func newBackend(ctx context.Context, credentials []BackendCredential, modelName 
 		pinnedAuthID = authIDs[0]
 		selector = &backendSelector{authID: pinnedAuthID, provider: provider}
 	} else {
-		seriesSelector = &backendSeriesSelector{authIDs: subscriptionAuthIDs, backupAuthID: backupAuthID, provider: provider, names: profileNames}
-		routes, errRoutes := newBackendSessionStore(credentials, loaded, backupAuthID, backupAPIKey)
+		seriesSelector = &backendSeriesSelector{authIDs: subscriptionAuthIDs, backupIDs: backupIDs, provider: provider, names: profileNames}
+		seriesSelector.backupStates = make(map[string]*backupState, len(backups))
+		for i, id := range backupIDs {
+			seriesSelector.backupStates[id] = &backupState{BackendBackup: backups[i]}
+		}
+		if bedrockAuthID != "" {
+			seriesSelector.modelChecks = make(chan string, 16)
+		}
+		routes, errRoutes := newBackendSessionStore(credentials, loaded, backupOrigins)
 		if errRoutes != nil {
 			return nil, errRoutes
 		}
@@ -236,7 +257,11 @@ func newBackend(ctx context.Context, credentials []BackendCredential, modelName 
 	switch provider {
 	case "claude":
 		executor := newSharedClaudeExecutor(runtimeexecutor.NewClaudeExecutor(cfg), stores)
-		manager.RegisterExecutor(withBackendUpstreamRecordingObserved(executor, func(authID string, record *backendUpstreamError) {
+		var registered coreauth.ProviderExecutor = executor
+		if bedrockAuthID != "" {
+			registered = withBedrockBackup(executor, bedrockAuthID, bedrockRegion, newAWSCredentials())
+		}
+		manager.RegisterExecutor(withBackendUpstreamRecordingObserved(registered, func(authID string, record *backendUpstreamError) {
 			if seriesSelector != nil {
 				seriesSelector.noteBackupUpstream(authID, record)
 			}
@@ -270,7 +295,7 @@ func newBackend(ctx context.Context, credentials []BackendCredential, modelName 
 			return nil, errors.New("cannot register the selected inference credentials")
 		}
 	}
-	pollQuota := seriesSelector != nil && (len(subscriptionAuthIDs) > 1 || backupAuthID != "")
+	pollQuota := seriesSelector != nil && (len(subscriptionAuthIDs) > 1 || len(backupIDs) > 0)
 	if pollQuota {
 		loadBackendWeeklyQuotas(ctx, manager, seriesSelector, subscriptionAuthIDs, quotaRequest)
 	}
@@ -292,15 +317,24 @@ func newBackend(ctx context.Context, credentials []BackendCredential, modelName 
 	if pollQuota {
 		backend.quotaPollDone = startBackendQuotaPolling(runCtx, manager, seriesSelector, subscriptionAuthIDs, quotaRequest, nil)
 	}
-	if seriesSelector != nil && backupAuthID != "" && routing.checkBackupCredit {
-		backend.backupDone = startBackupCreditChecks(runCtx, seriesSelector, newBackupCreditCheck(backupAPIKey, backendBackupCheckBaseURL, &http.Client{Timeout: 20 * time.Second}), nil)
+	if seriesSelector != nil && routing.checkBackupCredit {
+		for i, id := range backupIDs {
+			client := &http.Client{Timeout: 20 * time.Second}
+			if backups[i].bedrock() {
+				check := newBedrockCheck(backups[i].BedrockRegion, newAWSCredentials(), client)
+				backend.backupDone = append(backend.backupDone, startBedrockChecks(runCtx, seriesSelector, id, check, seriesSelector.modelChecks, nil))
+				continue
+			}
+			check := newBackupCreditCheck(backups[i].APIKey, backendBackupCheckBaseURL, client)
+			backend.backupDone = append(backend.backupDone, startBackupCreditChecks(runCtx, seriesSelector, id, check, nil))
+		}
 	}
 	if seriesSelector != nil {
 		subscriptions := make([]string, 0, len(subscriptionAuthIDs))
 		for _, id := range subscriptionAuthIDs {
 			subscriptions = append(subscriptions, profileNames[id])
 		}
-		lg().Info("inference backend started", "mode", "pool", "profiles", strings.Join(subscriptions, ","), "api_backup", backupAPIKey != "")
+		lg().Info("inference backend started", "mode", "pool", "profiles", strings.Join(subscriptions, ","), "backups", len(backupIDs))
 		backend.observeDone = startBackendObservation(runCtx, seriesSelector, routing.snapshotInterval)
 		registerStateSource(backend)
 	} else {
@@ -317,8 +351,8 @@ func (b *Backend) Close() error {
 	}
 	b.once.Do(func() {
 		b.cancel()
-		if b.backupDone != nil {
-			<-b.backupDone
+		for _, done := range b.backupDone {
+			<-done
 		}
 		if b.quotaPollDone != nil {
 			<-b.quotaPollDone
@@ -703,9 +737,13 @@ type backendSeriesCandidate struct {
 // answer takes a subscription out: a 429 carrying anthropic-ratelimit-unified-status: rejected
 // (quotaBlockedUntil, for its retry-after or unified reset) or a dead login, which the core handles.
 type backendSeriesSelector struct {
-	mu                sync.Mutex
-	authIDs           []string
-	backupAuthID      string
+	mu      sync.Mutex
+	authIDs []string
+	// backupIDs are the backups' auth ids in configured order (BackendBackup); backupStates, their health.
+	backupIDs    []string
+	backupStates map[string]*backupState
+	// modelChecks queues a model for the Bedrock backup's check (startBedrockChecks); nil without Bedrock.
+	modelChecks       chan string
 	provider          string
 	quota             map[string]backendWeeklyQuota
 	quotaRevision     map[string]uint64
@@ -763,11 +801,6 @@ type backendSeriesSelector struct {
 	overPoll map[string]string
 	stats    *selectorStats
 	limiter  *every
-
-	// The API-key backup's health (backend_backup_health.go). Unknown until the first check, which runs at start.
-	backupChecked     bool
-	backupUnavailable bool
-	backupWhy         string
 }
 
 // Pick chooses an account for a request and then records the decision (log and metrics).
@@ -814,17 +847,30 @@ func (s *backendSeriesSelector) pick(ctx context.Context, provider, model string
 				return nil, s.boundUnavailableErrorLocked(ctx, id, availabilityModel)
 			}
 		}
-		if s.backupAuthID != "" {
-			if _, failed := backendAttemptStatus(ctx, s.backupAuthID, availabilityModel); failed {
-				return nil, s.boundUnavailableErrorLocked(ctx, s.backupAuthID, availabilityModel)
+		for _, id := range s.backupIDs {
+			if _, failed := backendAttemptStatus(ctx, id, availabilityModel); failed {
+				return nil, s.boundUnavailableErrorLocked(ctx, id, availabilityModel)
 			}
 		}
 		return nil, backendRefuse(backendRefusalUnavailable, "inference failed before this retry; not replaying the request on another account")
 	}
 	// A paid API credential is not subscription capacity: do not use it to
 	// bypass the ten-percent reserve or an ordinary provider/request failure.
-	if switchable && s.backupAuthID != "" && s.backupUsableLocked() && s.subscriptionsExhaustedLocked() {
-		return s.pickBackupLocked(ctx, model, opts, auths, sessionID)
+	if switchable && len(s.backupIDs) > 0 && s.subscriptionsExhaustedLocked() {
+		// The first that the core will also hand the request to: one it has cooled down (a 429 or a 5xx) is
+		// passed over for the next, not allowed to block the rest.
+		var lastErr error
+		for _, id := range s.usableBackupsLocked(availabilityModel, interactiveClaudeCode(opts.Headers)) {
+			picked, bound, err := s.pickBackupLocked(ctx, id, model, opts, auths, sessionID)
+			if err == nil || bound {
+				// A failure to record the conversation's route is not the backup's: it is not retried elsewhere.
+				return picked, err
+			}
+			lastErr = err
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
 	}
 	if sessionID != "" {
 		boundID, boundFound, errBinding := s.sessionBindingLocked(sessionID, auths, opaque)
@@ -851,7 +897,7 @@ func (s *backendSeriesSelector) pick(ctx context.Context, provider, model string
 		// A self-contained child starts its own binding. It inherits the parent
 		// only when its first payload carries state that cannot cross accounts.
 		if boundFound && !(inheritedParent && switchable) {
-			if boundID == s.backupAuthID && switchable {
+			if s.isBackup(boundID) && switchable {
 				// Return clean work to subscriptions as soon as capacity resets.
 				// Opaque API continuations still take the ordinary bound path below.
 				selected := s.preferredUsableAuthLocked(ctx, availabilityModel, opts, auths, "")
@@ -866,6 +912,11 @@ func (s *backendSeriesSelector) pick(ctx context.Context, provider, model string
 					return s.bindSessionLocked(ctx, sessionID, picked)
 				}
 				return picked, err
+			}
+			// Interactive Claude Code never continues on a credit key or Bedrock, even a conversation that began
+			// there headless and carries state bound to it: that state cannot move, so the request is refused.
+			if state := s.backupLocked(boundID); state != nil && state.inferenceOnly() && interactiveClaudeCode(opts.Headers) {
+				return nil, backendRefuse(backendRefusalUnavailable, "this conversation is on "+s.backupDescriptionLocked(boundID)+", which serves inference calls only, not interactive Claude Code; start a new conversation")
 			}
 			if bound := backendSeriesAuthByID(auths, s.provider, boundID); bound != nil {
 				// A self-contained request leaves a subscription past its last-resort reserve as soon as a
@@ -1047,22 +1098,29 @@ func (s *backendSeriesSelector) noSubscriptionRefusalLocked(ctx context.Context,
 	return s.boundUnavailableErrorLocked(ctx, ranked[0].auth.ID, model)
 }
 
-func (s *backendSeriesSelector) pickBackupLocked(ctx context.Context, model string, opts coreexecutor.Options, auths []*coreauth.Auth, sessionID string) (*coreauth.Auth, error) {
-	backup := backendSeriesAuthByID(auths, s.provider, s.backupAuthID)
+// pickBackupLocked picks this backup; bound says the pick succeeded and the error, if any, came from binding the
+// conversation to it.
+func (s *backendSeriesSelector) pickBackupLocked(ctx context.Context, backupID, model string, opts coreexecutor.Options, auths []*coreauth.Auth, sessionID string) (*coreauth.Auth, bool, error) {
+	backup := backendSeriesAuthByID(auths, s.provider, backupID)
 	if backup == nil {
-		return nil, backendRefuse(backendRefusalUnavailable, "the final API-key backup is unavailable")
+		return nil, false, backendRefuse(backendRefusalUnavailable, "the backup is unavailable")
+	}
+	picked, err := s.pickAuthLocked(ctx, model, opts, backup)
+	if err != nil || picked == nil {
+		return picked, false, err
+	}
+	if sessionID != "" {
+		if picked, err = s.bindSessionLocked(ctx, sessionID, picked); err != nil || picked == nil {
+			return picked, true, err
+		}
 	}
 	if s.limiter == nil {
 		s.limiter = newEvery(time.Minute)
 	}
-	if s.limiter.allow("backup") {
-		lg().Warn("every subscription is rate limited by Anthropic"+s.reservedNoteLocked()+": using the paid API-key backup", "session", sessionTag(sessionID))
+	if name := s.backupNameLocked(backupID); s.limiter.allow("backup:" + name) {
+		lg().Warn("every subscription is rate limited by Anthropic"+s.reservedNoteLocked()+": using "+s.backupDescriptionLocked(backupID), "backup", name, "session", sessionTag(sessionID))
 	}
-	picked, err := s.pickAuthLocked(ctx, model, opts, backup)
-	if err == nil && sessionID != "" && picked != nil {
-		return s.bindSessionLocked(ctx, sessionID, picked)
-	}
-	return picked, err
+	return picked, true, nil
 }
 
 func (s *backendSeriesSelector) initializeLocked() {
@@ -1105,7 +1163,7 @@ func (s *backendSeriesSelector) pickAuthLocked(ctx context.Context, model string
 	// Only Anthropic's own rejection of a real request holds a subscription back, or the owner's reserve.
 	// A polled weekly 100% does not: the request goes to Anthropic, which decides (it served at that
 	// figure on 2026-10-11).
-	if auth != nil && auth.ID != s.backupAuthID {
+	if auth != nil && !s.isBackup(auth.ID) {
 		blocked := s.quotaBlockedLocked(auth.ID)
 		if s.reservedLocked(auth.ID) {
 			refusal := s.reserveRefusalLocked(auth.ID)
@@ -1119,7 +1177,7 @@ func (s *backendSeriesSelector) pickAuthLocked(ctx context.Context, model string
 		}
 	}
 	// A used-up Fable allowance holds a subscription back from Fable requests only.
-	if auth != nil && auth.ID != s.backupAuthID && (isFableModel(model) || isFableModel(backendAvailabilityModel(model, opts))) && s.fableBlockedLocked(auth.ID) {
+	if auth != nil && !s.isBackup(auth.ID) && (isFableModel(model) || isFableModel(backendAvailabilityModel(model, opts))) && s.fableBlockedLocked(auth.ID) {
 		return nil, s.fableBlockedRefusalLocked(auth.ID)
 	}
 	return (&coreauth.FillFirstSelector{}).Pick(ctx, s.provider, backendAvailabilityModel(model, opts), opts, []*coreauth.Auth{auth})
@@ -1268,7 +1326,7 @@ func (s *backendSeriesSelector) quotaBlockedLocked(authID string) bool {
 }
 
 func (s *backendSeriesSelector) observeQuota(authID string, quota backendWeeklyQuota) {
-	if strings.TrimSpace(authID) == "" || authID == s.backupAuthID || !quota.known {
+	if strings.TrimSpace(authID) == "" || s.isBackup(authID) || !quota.known {
 		return
 	}
 	if quota.used < 0 {
@@ -1334,7 +1392,7 @@ func (s *backendSeriesSelector) OnResult(result coreauth.Result) {
 		return
 	}
 	s.initializeLocked()
-	if result.AuthID == s.backupAuthID {
+	if s.isBackup(result.AuthID) {
 		// API rate limits are not subscription weekly meters. The manager owns
 		// the final credential's own cooldown and there is no further fallback.
 		return

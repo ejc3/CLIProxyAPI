@@ -378,3 +378,35 @@ func TestBackupAPIKeyFallsBackToItsNameBeforeTheRename(t *testing.T) {
 		t.Fatalf("the new name did not win: source %q, err %v", source, err)
 	}
 }
+
+func TestReadCreditAPIKeys(t *testing.T) {
+	t.Setenv("CLAW_MASTER_TEST_CREDIT_KEYS", `[{"name":"a","key":"sk-ant-synthetic-a","renews_day":15},{"name":"b","key":"sk-ant-synthetic-b","renews_day":31}]`)
+	got, err := readCreditAPIKeys("env:CLAW_MASTER_TEST_CREDIT_KEYS")
+	if err != nil || len(got) != 2 || got[0].Name != "a" || got[0].APIKey != "sk-ant-synthetic-a" || got[0].RenewsDay != 15 || got[1].RenewsDay != 31 {
+		t.Fatalf("readCreditAPIKeys = %+v, %v", got, err)
+	}
+	path := filepath.Join(t.TempDir(), "keys.json")
+	if err := os.WriteFile(path, []byte(`[{"name":"c","key":"sk-ant-synthetic-c","renews_day":1}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readCreditAPIKeys(path); err != nil || len(got) != 1 || got[0].Name != "c" {
+		t.Fatalf("from a file: %+v, %v", got, err)
+	}
+	if got, err := readCreditAPIKeys(""); err != nil || got != nil {
+		t.Fatalf("no source: %+v, %v", got, err)
+	}
+	for name, value := range map[string]string{
+		"not JSON":      `sk-ant-synthetic-raw`,
+		"unknown field": `[{"name":"a","key":"sk-ant-x","renews_day":1,"extra":1}]`,
+		"no day":        `[{"name":"a","key":"sk-ant-x"}]`,
+		"bad key":       `[{"name":"a","key":"sk ant","renews_day":1}]`,
+		"empty":         ``,
+	} {
+		t.Setenv("CLAW_MASTER_TEST_CREDIT_KEYS", value)
+		if _, err := readCreditAPIKeys("env:CLAW_MASTER_TEST_CREDIT_KEYS"); err == nil {
+			t.Fatalf("%s: accepted", name)
+		} else if strings.Contains(err.Error(), "synthetic") || strings.Contains(err.Error(), "sk-ant-x") {
+			t.Fatalf("%s: the error quotes the key: %v", name, err)
+		}
+	}
+}

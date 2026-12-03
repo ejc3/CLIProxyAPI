@@ -13,7 +13,7 @@ func backendAPIBackupTestSelector(t *testing.T) (*backendSeriesSelector, []*core
 	t.Helper()
 	reset := time.Date(2026, time.October, 4, 12, 0, 0, 0, time.UTC)
 	selector := &backendSeriesSelector{
-		authIDs: []string{"subscription-a", "subscription-b"}, backupAuthID: "api-backup", provider: "claude",
+		authIDs: []string{"subscription-a", "subscription-b"}, backupIDs: []string{"api-backup"}, provider: "claude",
 		now: func() time.Time { return reset.Add(-24 * time.Hour) },
 	}
 	t.Cleanup(selector.Stop)

@@ -68,7 +68,7 @@ func Serve(ctx context.Context, profiles []Profile, opts ServeOptions) error {
 	}
 	defer func() { _ = proxy.Close() }()
 	proxy.setBalanced(opts.Balanced)
-	lg().Info("claw-master server started", "listen", proxy.Addr(), "open_loopback", proxy.OpenAddr(), "api_backup", opts.BackupAPIKey != "", "balanced", opts.Balanced)
+	lg().Info("claw-master server started", "listen", proxy.Addr(), "open_loopback", proxy.OpenAddr(), "api_backup", opts.BackupAPIKey != "", "backups", len(opts.Backups), "balanced", opts.Balanced)
 	summaryDone := startProxySummary(ctx, proxy, opts.SnapshotInterval)
 	defer func() { <-summaryDone; lg().Info("claw-master server stopped") }()
 	if opts.Out != nil {
