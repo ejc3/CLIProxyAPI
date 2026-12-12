@@ -254,8 +254,9 @@ polled weekly figure (or always, at 100).
 
 ### Holding part of a subscription out of the pool: `--profile-reserve-file`
 
-`serve --profile-reserve-file PATH` names a file of `PROFILE=N` or `PROFILE=N last-resort` lines,
-where `PROFILE` is a subscription profile's name and `N` a whole percent from 0 to 100. A line starting
+`serve --profile-reserve-file PATH` names a file of `PROFILE=N` lines, each optionally followed by
+`last-resort` and `first-days D` (either order), where `PROFILE` is a subscription profile's name, `N` a
+whole percent from 0 to 100 and `D` a number of days from 1 to 6. A line starting
 with `#` is a comment; blank lines are ignored.
 
 ```text
@@ -265,6 +266,8 @@ claude-kept-20261112=100
 claude-secondary=30
 # past 80% of its week, used only when every other subscription is out
 claude-third=20 last-resort
+# its owner's alone for five days after each weekly reset; the pool may use what is left in the last two
+claude-owned=100 first-days 5
 ```
 
 A reserve of N holds the last N% of that subscription's weekly allowance back: the pool treats the
@@ -288,6 +291,15 @@ only as a last resort` when it crosses, and `last-resort profile used: every oth
 out` the first time it takes a request with every other subscription out, again after work has gone
 to another subscription in between.
 
+**`first-days D`.** The reserve applies only in the first `D` days of each weekly window, the days after
+each weekly reset; after them the profile is back in the pool under the ordinary rules, and the next reset
+starts the `D` days again. `claude-owned=100 first-days 5` keeps the pool off the subscription for five
+days after every reset, so its owner has them to themselves, and lets the pool use what is left in the
+last two days instead of letting it lapse. With `N` below 100 the threshold applies only inside those days.
+The window comes from the weekly reset the poll and response headers report (it starts seven days before
+it), so a reset claimed early moves it. While the reset is not known the reserve applies, as if in its
+days. A continuation refused by a `first-days` reserve gets the end of its days as `retry-after`.
+
 Without the mode word, out by its reserve behaves as out by Anthropic's credential-scoped `429`:
 
 - New conversations do not select it, and a self-contained request bound to it moves to the
@@ -308,12 +320,13 @@ in, with no restart, so within about two minutes. The wait is because a file edi
 read half-written, and a prefix may parse (`claude-x=100` cut to `claude-x=1`, or an empty file).
 A self-contained conversation on a reserved profile with no other subscription usable gets the
 pool-wide refusal (the earliest time any subscription comes back), not the reserved profile's. A file that cannot be read,
-or has any invalid line (not `PROFILE=N` or `PROFILE=N last-resort`, any other word after the percent,
-N outside 0..100 or not a whole number, a profile named twice), is not loaded: the reserves already in use stay (none, at start) and the log says why, naming
+or has any invalid line (not `PROFILE=N` with optional `last-resort` and `first-days D`, any other word
+after the percent or one of those twice, N outside 0..100 or not a whole number, D outside 1..6, a profile
+named twice), is not loaded: the reserves already in use stay (none, at start) and the log says why, naming
 the line number. The server starts whether the file is missing or bad. The log says `profile reserves
-loaded` with each `profile=N` (`profile=N/last-resort` for the mode), and once when a profile enters or leaves reserve-out (`profile held in
+loaded` with each `profile=N` (`/last-resort` and `/first-days=D` appended when set), and once when a profile enters or leaves reserve-out (`profile held in
 reserve: out of the pool` / `profile released from reserve: back in the pool`, with its `used_pct`
-and `threshold_pct`). `claw_master.quota.reserved` {profile} is 1 while a reserve holds a profile out, 2 while it is past a
+and `threshold_pct`, and `first_days` when set). `claw_master.quota.reserved` {profile} is 1 while a reserve holds a profile out, 2 while it is past a
 last-resort reserve.
 
 Quota state is refreshed from Anthropic's rate-limit response headers. A
