@@ -726,6 +726,8 @@ type backendSeriesCandidate struct {
 	fableBand int // for a Fable request, backendSeriesSelector.fableBandRankLocked
 	// lastResort: past its last-resort reserve, so after every other candidate whatever its band
 	lastResort bool
+	// owned: the request's own subscription (ownedByRequesterLocked), so before every other candidate
+	owned bool
 }
 
 // backendSeriesSelector picks the subscription for a request. The usage poll (and the weekly
@@ -789,7 +791,10 @@ type backendSeriesSelector struct {
 	// loaded from --profile-reserve-file. reserveState is what a reserve does to each subscription now
 	// ("out" or "last-resort"), for the once-per-change log line; lastResortInUse, which last-resort
 	// subscriptions have taken requests since that was last logged.
-	reserveFor      func(profile string) ProfileReserve
+	reserveFor func(profile string) ProfileReserve
+	// requester is the labelled client account (requestAccountLabel) of the request pick is choosing for,
+	// "" between picks and for an unlabelled one: a subscription whose reserve names it as owner is its own.
+	requester       string
 	reserveState    map[string]string
 	lastResortInUse map[string]bool
 
@@ -838,11 +843,15 @@ func (s *backendSeriesSelector) pick(ctx context.Context, provider, model string
 	// conservative rather than establishing a guessed continuation origin.
 	opaque := !switchable && len(opts.OriginalRequest) != 0
 
+	requester := requestAccountLabel(opts.OriginalRequest)
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopped {
 		return nil, backendRefuse(backendRefusalUnavailable, "ordered inference selector is stopped")
 	}
+	s.requester = requester
+	defer func() { s.requester = "" }()
 	s.initializeLocked()
 	availabilityModel := backendAvailabilityModel(model, opts)
 	fable := isFableModel(availabilityModel) || isFableModel(model)
@@ -930,6 +939,13 @@ func (s *backendSeriesSelector) pick(ctx context.Context, provider, model string
 				return nil, backendRefuse(backendRefusalInvalid, "this conversation is on "+s.backupDescriptionLocked(boundID)+", which serves the apps' API endpoint only, not Claude Code; start a new conversation")
 			}
 			if bound := backendSeriesAuthByID(auths, s.provider, boundID); bound != nil {
+				// A self-contained request of a subscription's owner moves to it from any other subscription
+				// as soon as it is usable (switch reason "owner").
+				if switchable && !s.ownedByRequesterLocked(boundID) {
+					if next := s.preferredUsableAuthLocked(ctx, availabilityModel, opts, auths, boundID); next != nil && s.ownedByRequesterLocked(next.ID) {
+						return s.bindSessionLocked(ctx, sessionID, next)
+					}
+				}
 				// A self-contained request leaves a subscription past its last-resort reserve as soon as a
 				// better-ranked one is usable; opaque state stays while the subscription can serve it.
 				if switchable && s.lastResortLocked(boundID) {
@@ -1245,7 +1261,8 @@ func (s *backendSeriesSelector) preferredAuthWithAvailabilityLocked(auths []*cor
 // rankedCandidatesLocked is every configured subscription that Anthropic has not rejected (no real 429
 // in force) and no profile reserve holds out, best first. The poll orders them and excludes none: ok
 // band, then unknown, then reserve, then what the poll calls exhausted; within a band, the earliest weekly reset first, then the
-// configured order. A subscription past its last-resort reserve comes after every other one. For a Fable request, a subscription Anthropic refused Fable is left out too, and the
+// configured order. A subscription past its last-resort reserve comes after every other one. The request's
+// own subscription (its reserve names the request's account as owner) comes before every other one. For a Fable request, a subscription Anthropic refused Fable is left out too, and the
 // Fable allowance ranks alongside the week: the worse of the two bands first, then the Fable band.
 func (s *backendSeriesSelector) rankedCandidatesLocked(auths []*coreauth.Auth, excludedAuthID string, availableOnly, fable bool) []backendSeriesCandidate {
 	ranked := make([]backendSeriesCandidate, 0, len(s.authIDs))
@@ -1256,13 +1273,17 @@ func (s *backendSeriesSelector) rankedCandidatesLocked(auths []*coreauth.Auth, e
 		if availableOnly && backendSeriesAuthByID(auths, s.provider, authID) == nil {
 			continue
 		}
-		candidate := backendSeriesCandidate{auth: &coreauth.Auth{ID: authID, Provider: s.provider}, quota: s.currentQuotaLocked(authID), order: order, lastResort: s.lastResortLocked(authID)}
+		candidate := backendSeriesCandidate{auth: &coreauth.Auth{ID: authID, Provider: s.provider}, quota: s.currentQuotaLocked(authID), order: order,
+			lastResort: s.lastResortLocked(authID), owned: s.ownedByRequesterLocked(authID)}
 		if fable {
 			candidate.fableBand = s.fableBandRankLocked(authID)
 		}
 		ranked = append(ranked, candidate)
 	}
 	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].owned != ranked[j].owned {
+			return ranked[i].owned
+		}
 		if ranked[i].lastResort != ranked[j].lastResort {
 			return ranked[j].lastResort
 		}

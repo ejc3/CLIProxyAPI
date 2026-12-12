@@ -18,12 +18,14 @@ import (
 // usage reaches (100 - N)%, always at 100. It is the one opt-in exception to "the poll is advisory".
 
 func TestParseProfileReservesReadsProfileEqualsPercentLines(t *testing.T) {
-	got, err := ParseProfileReserves([]byte("# kept for its owner\nclaude-kept-20261112=100\n\n  claude-secondary = 30 \n\t# indented comment\nclaude-third=0\nclaude-fourth=007\nclaude-fifth=40 last-resort\n  claude-sixth =  100\t last-resort \n"))
+	got, err := ParseProfileReserves([]byte("# kept for its owner\nclaude-kept-20261112=100\n\n  claude-secondary = 30 \n\t# indented comment\nclaude-third=0\nclaude-fourth=007\nclaude-fifth=40 last-resort\n  claude-sixth =  100\t last-resort \nclaude-seventh=100 first-days 5\nclaude-eighth=30 first-days 2 last-resort\nclaude-ninth=30 last-resort first-days 6\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]ProfileReserve{"claude-kept-20261112": {Percent: 100}, "claude-secondary": {Percent: 30}, "claude-third": {}, "claude-fourth": {Percent: 7},
-		"claude-fifth": {Percent: 40, LastResort: true}, "claude-sixth": {Percent: 100, LastResort: true}}
+		"claude-fifth": {Percent: 40, LastResort: true}, "claude-sixth": {Percent: 100, LastResort: true},
+		"claude-seventh": {Percent: 100, FirstDays: 5}, "claude-eighth": {Percent: 30, LastResort: true, FirstDays: 2},
+		"claude-ninth": {Percent: 30, LastResort: true, FirstDays: 6}}
 	if !maps.Equal(got, want) {
 		t.Fatalf("reserves = %v, want %v", got, want)
 	}
@@ -48,15 +50,21 @@ func TestParseProfileReservesRefusesEveryInvalidLine(t *testing.T) {
 		{"plus sign", "claude-a=+5\n", "line 1: the reserve of claude-a must be a whole percent from 0 to 100"},
 		{"fraction", "claude-a=12.5\n", "line 1: the reserve of claude-a must be a whole percent from 0 to 100"},
 		{"percent sign", "claude-a=30%\n", "line 1: the reserve of claude-a must be a whole percent from 0 to 100"},
-		{"trailing comment", "claude-a=30 # mine\n", "line 1: after the percent of claude-a the only word allowed is last-resort"},
-		{"misspelt mode", "claude-a=30 lastresort\n", "line 1: after the percent of claude-a the only word allowed is last-resort"},
-		{"mode in capitals", "claude-a=30 Last-Resort\n", "line 1: after the percent of claude-a the only word allowed is last-resort"},
-		{"mode with an underscore", "claude-a=30 last_resort\n", "line 1: after the percent of claude-a the only word allowed is last-resort"},
-		{"words after the mode", "claude-a=30 last-resort please\n", "line 1: after the percent of claude-a the only word allowed is last-resort"},
-		{"mode twice", "claude-a=30 last-resort last-resort\n", "line 1: after the percent of claude-a the only word allowed is last-resort"},
+		{"trailing comment", "claude-a=30 # mine\n", "line 1: after the percent of claude-a the only words allowed are last-resort, first-days D (D from 1 to 6) and owner NAME, each once"},
+		{"misspelt mode", "claude-a=30 lastresort\n", "line 1: after the percent of claude-a the only words allowed are last-resort, first-days D (D from 1 to 6) and owner NAME, each once"},
+		{"mode in capitals", "claude-a=30 Last-Resort\n", "line 1: after the percent of claude-a the only words allowed are last-resort, first-days D (D from 1 to 6) and owner NAME, each once"},
+		{"mode with an underscore", "claude-a=30 last_resort\n", "line 1: after the percent of claude-a the only words allowed are last-resort, first-days D (D from 1 to 6) and owner NAME, each once"},
+		{"words after the mode", "claude-a=30 last-resort please\n", "line 1: after the percent of claude-a the only words allowed are last-resort, first-days D (D from 1 to 6) and owner NAME, each once"},
+		{"mode twice", "claude-a=30 last-resort last-resort\n", "line 1: after the percent of claude-a the only words allowed are last-resort, first-days D (D from 1 to 6) and owner NAME, each once"},
 		{"mode without a percent", "claude-a=last-resort\n", "line 1: the reserve of claude-a must be a whole percent from 0 to 100"},
 		{"mode before the percent", "claude-a=last-resort 30\n", "line 1: the reserve of claude-a must be a whole percent from 0 to 100"},
 		{"duplicate across modes", "claude-a=30\nclaude-a=30 last-resort\n", "line 2: claude-a is named twice"},
+		{"first-days without a count", "claude-a=100 first-days\n", "line 1: after the percent of claude-a the only words allowed are last-resort, first-days D (D from 1 to 6) and owner NAME, each once"},
+		{"first-days of 0", "claude-a=100 first-days 0\n", "line 1: after the percent of claude-a the only words allowed are last-resort, first-days D (D from 1 to 6) and owner NAME, each once"},
+		{"first-days of 7", "claude-a=100 first-days 7\n", "line 1: after the percent of claude-a the only words allowed are last-resort, first-days D (D from 1 to 6) and owner NAME, each once"},
+		{"first-days in words", "claude-a=100 first-days five\n", "line 1: after the percent of claude-a the only words allowed are last-resort, first-days D (D from 1 to 6) and owner NAME, each once"},
+		{"first-days twice", "claude-a=100 first-days 5 first-days 4\n", "line 1: after the percent of claude-a the only words allowed are last-resort, first-days D (D from 1 to 6) and owner NAME, each once"},
+		{"a count without first-days", "claude-a=100 5\n", "line 1: after the percent of claude-a the only words allowed are last-resort, first-days D (D from 1 to 6) and owner NAME, each once"},
 		{"two equals", "claude-a=30=40\n", "line 1: the reserve of claude-a must be a whole percent from 0 to 100"},
 		{"duplicate", "claude-a=30\n# again\nclaude-a=30\n", "line 3: claude-a is named twice"},
 		{"bad line after good ones", "claude-a=30\nclaude-b=40\nnonsense\n", "line 3: a profile reserve must be PROFILE=N or PROFILE=N last-resort"},
@@ -642,4 +650,189 @@ func TestALastResortIsPreferredOverTheAPIBackup(t *testing.T) {
 	requireBackendAPIBackupPick(t, selector, onBackup, auths, "subscription-a")
 	rejectByAnthropic(selector, "subscription-a", time.Hour)
 	requireBackendAPIBackupPick(t, selector, backendAPIBackupTestOptions("all-out", false), auths, "api-backup")
+}
+
+// A first-days reserve applies only in the first D days after each weekly reset: PROFILE=100 first-days 5
+// keeps the pool off the subscription for five days, lets it in for the last two, and the next reset starts
+// the five days again. While the reset is not known it applies.
+func TestAFirstDaysReserveHoldsOnlyTheFirstDaysOfEachWeek(t *testing.T) {
+	logs := captureLogs(t, "info")
+	selector, auths, _ := namedSelector(t)
+	selector.reserveFor = func(name string) ProfileReserve {
+		if name == "claude-primary" {
+			return ProfileReserve{Percent: 100, FirstDays: 5}
+		}
+		return ProfileReserve{}
+	}
+	clock := selector.now()
+	selector.now = func() time.Time { return clock }
+	day := 24 * time.Hour
+	selector.observeQuota("profile-b", backendWeeklyQuota{known: true, used: 0.2, resetsAt: clock.Add(6*day + time.Hour)})
+
+	// The reset is not known: held, as if in its days.
+	selector.mu.Lock()
+	delete(selector.quota, "profile-a")
+	selector.mu.Unlock()
+	requireBackendSeriesPickWith(t, selector, plainRequest("unknown"), auths, "profile-b")
+
+	// Day 4 of its week (resets in 3 days): held. Opaque state bound to it is told when the days end.
+	reset := clock.Add(3 * day)
+	selector.observeQuota("profile-a", backendWeeklyQuota{known: true, used: 0.1, resetsAt: reset})
+	requireBackendSeriesPickWith(t, selector, plainRequest("day-four"), auths, "profile-b")
+	bound := opaqueRequest("bound")
+	bindSession(selector, bound, "profile-a")
+	_, err := selector.Pick(withBackendAttempt(t.Context()), "claude", backendAuthSelectionModel, bound, auths)
+	refusal := requireQuotaRefusal(t, err, reset.Add(-2*day))
+	if !strings.Contains(refusal.reason, "for the first 5 days of its week") {
+		t.Fatalf("refusal reason = %q", refusal.reason)
+	}
+	if out := logs.String(); !strings.Contains(out, "profile held in reserve: out of the pool") || !strings.Contains(out, "first_days=5") {
+		t.Fatalf("the hold was not logged with its days:\n%s", out)
+	}
+
+	// One minute before the five days end: still held. At their end: back in the pool, and preferred
+	// (it resets first).
+	clock = reset.Add(-2*day - time.Minute)
+	requireBackendSeriesPickWith(t, selector, plainRequest("last-minute"), auths, "profile-b")
+	clock = reset.Add(-2 * day)
+	requireBackendSeriesPickWith(t, selector, plainRequest("day-six"), auths, "profile-a")
+	if out := logs.String(); !strings.Contains(out, "profile released from reserve: back in the pool") {
+		t.Fatalf("the release was not logged:\n%s", out)
+	}
+
+	// The weekly reset passes: a new week, and its first five days are held again.
+	clock = reset.Add(time.Hour)
+	requireBackendSeriesPickWith(t, selector, plainRequest("new-week"), auths, "profile-b")
+}
+
+// The reserve's own terms still apply inside its days: first-days limits when a partial reserve can hold,
+// it never holds more.
+func TestAPartialFirstDaysReserveHoldsOnlyPastItsThresholdInItsDays(t *testing.T) {
+	selector, auths, _ := namedSelector(t)
+	selector.reserveFor = func(name string) ProfileReserve {
+		if name == "claude-primary" {
+			return ProfileReserve{Percent: 30, FirstDays: 5}
+		}
+		return ProfileReserve{}
+	}
+	clock := selector.now()
+	selector.now = func() time.Time { return clock }
+	day := 24 * time.Hour
+	selector.observeQuota("profile-b", backendWeeklyQuota{known: true, used: 0.2, resetsAt: clock.Add(6*day + time.Hour)})
+	selector.observeQuota("profile-a", backendWeeklyQuota{known: true, used: 0.5, resetsAt: clock.Add(3 * day)})
+	requireBackendSeriesPickWith(t, selector, plainRequest("below"), auths, "profile-a")
+	selector.observeQuota("profile-a", backendWeeklyQuota{known: true, used: 0.8, resetsAt: clock.Add(3 * day)})
+	requireBackendSeriesPickWith(t, selector, plainRequest("past"), auths, "profile-b")
+	clock = clock.Add(day)
+	requireBackendSeriesPickWith(t, selector, plainRequest("after-its-days"), auths, "profile-a")
+}
+
+// ownerRequest is a self-contained request from the client account accountID.
+func ownerRequest(session, accountID string) coreexecutor.Options {
+	opts := plainRequest(session)
+	opts.OriginalRequest = []byte(`{"metadata":{"user_id":"{\"account_uuid\":\"` + accountID + `\"}"},"messages":[{"role":"user","content":"hello"}]}`)
+	return opts
+}
+
+func withRoutingAccountLabels(t *testing.T, labels map[string]string) {
+	t.Helper()
+	previous := routingAccountLabels.Load()
+	setRoutingAccountLabels(labels)
+	t.Cleanup(func() { routingAccountLabels.Store(previous) })
+}
+
+// A subscription's owner (the reserve's owner NAME, an account label) gets it first: in the reserve's held
+// days, where everyone else's requests do not, and after them, ahead of a better-ranked subscription. A
+// self-contained conversation of the owner's moves to it; an unlabelled or other account's request does not.
+func TestASubscriptionsOwnerUsesItFirstAndThroughItsReserve(t *testing.T) {
+	const ownerID, otherID = "11111111-aaaa-4bbb-8ccc-000000000001", "11111111-aaaa-4bbb-8ccc-000000000002"
+	withRoutingAccountLabels(t, map[string]string{ownerID: "owner-a", otherID: "someone-else"})
+	logs := captureLogs(t, "info")
+	selector, auths, _ := namedSelector(t)
+	selector.reserveFor = func(name string) ProfileReserve {
+		if name == "claude-primary" {
+			return ProfileReserve{Percent: 100, FirstDays: 5, Owner: "owner-a"}
+		}
+		return ProfileReserve{}
+	}
+	clock := selector.now()
+	selector.now = func() time.Time { return clock }
+	day := 24 * time.Hour
+	reset := clock.Add(3 * day) // day 4 of its week: held
+	selector.observeQuota("profile-a", backendWeeklyQuota{known: true, used: 0.1, resetsAt: reset})
+	selector.observeQuota("profile-b", backendWeeklyQuota{known: true, used: 0.2, resetsAt: reset.Add(-day)}) // ranks first when both are in
+
+	requireBackendSeriesPickWith(t, selector, ownerRequest("owner-new", ownerID), auths, "profile-a")
+	requireBackendSeriesPickWith(t, selector, ownerRequest("other-new", otherID), auths, "profile-b")
+	requireBackendSeriesPickWith(t, selector, plainRequest("unlabelled"), auths, "profile-b")
+	requireBackendSeriesPickWith(t, selector, ownerRequest("unknown-account", "11111111-aaaa-4bbb-8ccc-000000000009"), auths, "profile-b")
+
+	// The owner's conversation on another subscription moves to theirs; it stays there.
+	moving := ownerRequest("owner-moving", ownerID)
+	bindSession(selector, moving, "profile-b")
+	requireBackendSeriesPickWith(t, selector, moving, auths, "profile-a")
+	requireBackendSeriesPickWith(t, selector, moving, auths, "profile-a")
+	if out := logs.String(); !strings.Contains(out, "reason=owner") {
+		t.Fatalf("the move to the owner's subscription was not logged with reason owner:\n%s", out)
+	}
+	// Another account's conversation bound to it during its days moves off it (reserved).
+	visiting := ownerRequest("other-bound", otherID)
+	bindSession(selector, visiting, "profile-a")
+	requireBackendSeriesPickWith(t, selector, visiting, auths, "profile-b")
+
+	// After its days, with profile-b ranked first (it resets first), the owner still gets theirs.
+	clock = reset.Add(-2 * day)
+	requireBackendSeriesPickWith(t, selector, ownerRequest("owner-later", ownerID), auths, "profile-a")
+	requireBackendSeriesPickWith(t, selector, ownerRequest("other-later", otherID), auths, "profile-b")
+
+	// Rejected by Anthropic, it is out for its owner too.
+	selector.mu.Lock()
+	selector.quotaBlockedUntil["profile-a"] = clock.Add(time.Hour)
+	selector.mu.Unlock()
+	requireBackendSeriesPickWith(t, selector, ownerRequest("owner-blocked", ownerID), auths, "profile-b")
+}
+
+// owner NAME is parsed in any order with the other words, once, and NAME must be a label.
+func TestParseProfileReservesReadsAnOwner(t *testing.T) {
+	got, err := ParseProfileReserves([]byte("claude-a=100 first-days 5 owner alice\nclaude-b=0 owner bob.smith\nclaude-c=30 owner c_d last-resort first-days 2\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]ProfileReserve{"claude-a": {Percent: 100, FirstDays: 5, Owner: "alice"}, "claude-b": {Owner: "bob.smith"},
+		"claude-c": {Percent: 30, LastResort: true, FirstDays: 2, Owner: "c_d"}}
+	if !maps.Equal(got, want) {
+		t.Fatalf("reserves = %v, want %v", got, want)
+	}
+	if got := describeProfileReserves(want); got != "claude-a=100/first-days=5/owner=alice claude-b=0/owner=bob.smith claude-c=30/last-resort/first-days=2/owner=c_d" {
+		t.Fatalf("described as %q", got)
+	}
+	for _, body := range []string{"claude-a=100 owner\n", "claude-a=100 owner alice owner bob\n", "claude-a=100 owner al/ice\n", "claude-a=100 owner " + strings.Repeat("x", 49) + "\n"} {
+		if _, err := ParseProfileReserves([]byte(body)); err == nil || !strings.Contains(err.Error(), "owner NAME, each once") {
+			t.Fatalf("ParseProfileReserves(%q) = %v, want refused", body, err)
+		}
+	}
+}
+
+// Routing knows whose a request is from the account labels whether telemetry runs or not, at start and on a
+// reload.
+func TestRoutingReadsTheAccountLabelsWithoutTelemetry(t *testing.T) {
+	const id = "11111111-aaaa-4bbb-8ccc-000000000003"
+	previous := routingAccountLabels.Load()
+	t.Cleanup(func() { routingAccountLabels.Store(previous) })
+	body := ownerRequest("s", strings.ToUpper(id)).OriginalRequest
+	stop, err := StartTelemetry(TelemetryOptions{AccountLabels: map[string]string{id: "first name"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stop(context.Background()) })
+	if got := requestAccountLabel(body); got != "first-name" {
+		t.Fatalf("at start: %q, want first-name", got)
+	}
+	SetAccountLabels(map[string]string{id: "second"})
+	if got := requestAccountLabel(body); got != "second" {
+		t.Fatalf("after a reload: %q, want second", got)
+	}
+	if got := requestAccountLabel(plainRequest("s").OriginalRequest); got != "" {
+		t.Fatalf("a request with no account: %q", got)
+	}
 }
