@@ -255,8 +255,8 @@ polled weekly figure (or always, at 100).
 ### Holding part of a subscription out of the pool: `--profile-reserve-file`
 
 `serve --profile-reserve-file PATH` names a file of `PROFILE=N` lines, each optionally followed by
-`last-resort` and `first-days D` (either order), where `PROFILE` is a subscription profile's name, `N` a
-whole percent from 0 to 100 and `D` a number of days from 1 to 6. A line starting
+`last-resort`, `first-days D` and `owner NAME` (any order), where `PROFILE` is a subscription profile's
+name, `N` a whole percent from 0 to 100, `D` a number of days from 1 to 6 and `NAME` an account label. A line starting
 with `#` is a comment; blank lines are ignored.
 
 ```text
@@ -267,7 +267,7 @@ claude-secondary=30
 # past 80% of its week, used only when every other subscription is out
 claude-third=20 last-resort
 # its owner's alone for five days after each weekly reset; the pool may use what is left in the last two
-claude-owned=100 first-days 5
+claude-owned=100 first-days 5 owner alice
 ```
 
 A reserve of N holds the last N% of that subscription's weekly allowance back: the pool treats the
@@ -300,6 +300,16 @@ The window comes from the weekly reset the poll and response headers report (it 
 it), so a reset claimed early moves it. While the reset is not known the reserve applies, as if in its
 days. A continuation refused by a `first-days` reserve gets the end of its days as `retry-after`.
 
+**`owner NAME`.** `NAME` is the subscription's owner: the label (`--account-label`, `--account-label-file`)
+of the Claude account they sign in to, as the metrics' `client_account` shows it. A request from that
+account (its `metadata.user_id`) goes to this subscription first, before every other one whatever the
+bands and resets, and the reserve never holds it out from them: `claude-owned=100 first-days 5 owner
+alice` is alice's alone for five days after each reset, and alice's sessions use it all week. A
+self-contained conversation of the owner's on another subscription moves to it as soon as it is usable
+(switch reason `owner`); opaque state stays where it is. Anthropic's own rejection still holds it out for
+the owner too, and the owner's requests then go to the rest of the pool. A request without a labelled
+account never counts as an owner's. `PROFILE=0 owner NAME` is owner preference with no reserve.
+
 Without the mode word, out by its reserve behaves as out by Anthropic's credential-scoped `429`:
 
 - New conversations do not select it, and a self-contained request bound to it moves to the
@@ -320,11 +330,11 @@ in, with no restart, so within about two minutes. The wait is because a file edi
 read half-written, and a prefix may parse (`claude-x=100` cut to `claude-x=1`, or an empty file).
 A self-contained conversation on a reserved profile with no other subscription usable gets the
 pool-wide refusal (the earliest time any subscription comes back), not the reserved profile's. A file that cannot be read,
-or has any invalid line (not `PROFILE=N` with optional `last-resort` and `first-days D`, any other word
-after the percent or one of those twice, N outside 0..100 or not a whole number, D outside 1..6, a profile
+or has any invalid line (not `PROFILE=N` with optional `last-resort`, `first-days D` and `owner NAME`, any
+other word after the percent or one of those twice, N outside 0..100 or not a whole number, D outside 1..6, a profile
 named twice), is not loaded: the reserves already in use stay (none, at start) and the log says why, naming
 the line number. The server starts whether the file is missing or bad. The log says `profile reserves
-loaded` with each `profile=N` (`/last-resort` and `/first-days=D` appended when set), and once when a profile enters or leaves reserve-out (`profile held in
+loaded` with each `profile=N` (`/last-resort`, `/first-days=D` and `/owner=NAME` appended when set), and once when a profile enters or leaves reserve-out (`profile held in
 reserve: out of the pool` / `profile released from reserve: back in the pool`, with its `used_pct`
 and `threshold_pct`, and `first_days` when set). `claw_master.quota.reserved` {profile} is 1 while a reserve holds a profile out, 2 while it is past a
 last-resort reserve.
@@ -882,7 +892,7 @@ backs that discipline up by masking secret-shaped keys and values.
 
 | level | event |
 |---|---|
-| info | `inference account switched` (conversation moved: `from`, `to`, `reason` = `weekly_exhausted` (Anthropic rejected it and the poll agrees the week is used up), `rate_limited` (rejected for another limit), `reserved` (its profile reserve took it out), `last_resort` (it is past a last-resort reserve and a better subscription is usable), `rebalanced`, `subscriptions_exhausted`, `subscription_capacity_returned`) |
+| info | `inference account switched` (conversation moved: `from`, `to`, `reason` = `weekly_exhausted` (Anthropic rejected it and the poll agrees the week is used up), `rate_limited` (rejected for another limit), `reserved` (its profile reserve took it out), `last_resort` (it is past a last-resort reserve and a better subscription is usable), `owner` (a self-contained conversation of a subscription's owner moved to it), `rebalanced`, `subscriptions_exhausted`, `subscription_capacity_returned`) |
 | info | `profile rate limited` / `profile available again`; `quota band changed` (`ok` / `reserve` at 90% / `exhausted`: what the poll says, not a refusal); `Anthropic accepted a request on a subscription the usage poll calls exhausted` (or `reserve`), once per profile per band |
 | info | `profile reserves loaded` (`reserves` = each `profile=N`); `profile held in reserve: out of the pool` / `profile past its reserve: used only as a last resort` / `profile released from reserve: back in the pool` (`reserve_pct`, `threshold_pct`, `used_pct`), once per change; `last-resort profile used: every other subscription is out`, once per episode; the 5-minute `quota` line gains `reserve_pct`, `reserved` and `last_resort` for a profile with a reserve |
 | info | `login refreshed`, `login refresh adopted from another claw-master process`, `adopted a newer login after a 401` |

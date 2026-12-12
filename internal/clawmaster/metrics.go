@@ -144,6 +144,7 @@ func tm() *instruments {
 // StartTelemetry starts metric export and returns a function that flushes and stops it. With no endpoint
 // and no reader it does nothing and returns a no-op.
 func StartTelemetry(opts TelemetryOptions) (func(context.Context) error, error) {
+	setRoutingAccountLabels(opts.AccountLabels)
 	reader := opts.Reader
 	if reader == nil {
 		if opts.Endpoint == "" {
@@ -408,17 +409,7 @@ var (
 // label for it (--account-label UUID=NAME) or acct-<8 hex of a hash>; "unknown" when the request carries
 // none (an API-key client, an old Claude Code).
 func clientAccountKey(raw []byte) string {
-	uid := gjson.GetBytes(raw, "metadata.user_id").String()
-	if uid == "" {
-		return "unknown"
-	}
-	id := ""
-	if strings.HasPrefix(strings.TrimSpace(uid), "{") {
-		id = gjson.Get(uid, "account_uuid").String()
-	} else if m := legacyUserID.FindStringSubmatch(uid); m != nil {
-		id = m[1]
-	}
-	id = strings.ToLower(strings.TrimSpace(id))
+	id := clientAccountID(raw)
 	if id == "" {
 		return "unknown"
 	}
@@ -429,6 +420,47 @@ func clientAccountKey(raw []byte) string {
 	}
 	sum := sha256.Sum256([]byte(id))
 	return accounts.admit("acct-"+hex.EncodeToString(sum[:4]), "other")
+}
+
+// clientAccountID is the incoming user's account id from metadata.user_id (lower case), or "".
+func clientAccountID(raw []byte) string {
+	uid := gjson.GetBytes(raw, "metadata.user_id").String()
+	if uid == "" {
+		return ""
+	}
+	id := ""
+	if strings.HasPrefix(strings.TrimSpace(uid), "{") {
+		id = gjson.Get(uid, "account_uuid").String()
+	} else if m := legacyUserID.FindStringSubmatch(uid); m != nil {
+		id = m[1]
+	}
+	return strings.ToLower(strings.TrimSpace(id))
+}
+
+// routingAccountLabels are the account labels (ACCOUNT_UUID -> NAME) routing reads to know whose request it
+// is (a profile reserve's owner): set with the telemetry's at start and on every reload, telemetry or not.
+var routingAccountLabels atomic.Pointer[map[string]string]
+
+func setRoutingAccountLabels(labels map[string]string) {
+	normalized := normalizeAccountLabels(labels)
+	routingAccountLabels.Store(&normalized)
+}
+
+// requestAccountLabel is the incoming user's account label, as the metrics' client_account carries it, for a
+// request whose account has one; "" otherwise (no account, or one without a label).
+func requestAccountLabel(raw []byte) string {
+	id := clientAccountID(raw)
+	if id == "" {
+		return ""
+	}
+	labels := routingAccountLabels.Load()
+	if labels == nil {
+		return ""
+	}
+	if label := (*labels)[id]; label != "" {
+		return sanitizeDimension(label)
+	}
+	return ""
 }
 
 func normalizeAccountLabels(in map[string]string) map[string]string {
@@ -442,6 +474,7 @@ func normalizeAccountLabels(in map[string]string) map[string]string {
 // SetAccountLabels replaces the running telemetry's account labels (ACCOUNT_UUID -> NAME) in one swap, so
 // a changed labels file takes effect without a restart. It returns false when telemetry is not running.
 func SetAccountLabels(labels map[string]string) bool {
+	setRoutingAccountLabels(labels)
 	inst := activeInstruments.Load()
 	if inst == nil {
 		return false

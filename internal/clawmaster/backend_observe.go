@@ -194,6 +194,8 @@ func (s *backendSeriesSelector) switchReasonLocked(fromID, toID string) string {
 		return "reserved"
 	case s.lastResortLocked(fromID):
 		return "last_resort"
+	case s.ownedByRequesterLocked(toID):
+		return "owner"
 	}
 	return "rebalanced"
 }

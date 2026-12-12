@@ -28,6 +28,11 @@ import (
 // each weekly reset): PROFILE=100 first-days 5 keeps the pool off a subscription for five days after
 // every reset, so its owner has those days to themselves, and lets the pool use what is left in the
 // last two. While the weekly reset is not known the reserve applies, as if in those days.
+//
+// PROFILE=N owner NAME names the subscription's owner: the client account (its --account-label name) whose
+// requests it is. The owner's requests go to it first, whatever its rank, a self-contained conversation of
+// theirs moves to it, and its reserve never holds it out from them; everyone else's requests see the
+// reserve as usual. PROFILE=0 owner NAME is owner preference with no reserve.
 
 // profileReserveRetryAfter is the retry-after the pool gives for a reserved subscription that has no
 // weekly reset to wait for: one held at 100 (only a change to the reserve file lifts it), or one whose
@@ -41,6 +46,9 @@ const profileReserveLastResort = "last-resort"
 // days (1 to 6) of each weekly window.
 const profileReserveFirstDays = "first-days"
 
+// profileReserveOwner is the word for PROFILE=N owner NAME.
+const profileReserveOwner = "owner"
+
 // backendWeek is the length of a subscription's weekly window.
 const backendWeek = 7 * 24 * time.Hour
 
@@ -51,6 +59,7 @@ type ProfileReserve struct {
 	Percent    int
 	LastResort bool
 	FirstDays  int
+	Owner      string // the client account (its --account-label name) the subscription belongs to, or ""
 }
 
 func (r ProfileReserve) String() string {
@@ -60,6 +69,9 @@ func (r ProfileReserve) String() string {
 	}
 	if r.FirstDays > 0 {
 		s += " " + profileReserveFirstDays + " " + strconv.Itoa(r.FirstDays)
+	}
+	if r.Owner != "" {
+		s += " " + profileReserveOwner + " " + r.Owner
 	}
 	return s
 }
@@ -92,10 +104,14 @@ var profileReservePercent = regexp.MustCompile(`^[0-9]{1,3}$`)
 
 var profileReserveDays = regexp.MustCompile(`^[1-6]$`)
 
-// ParseProfileReserves reads PROFILE=N lines, each optionally followed by last-resort and first-days D in
-// either order: N an integer from 0 to 100, D from 1 to 6, a line starting with # a comment, blank lines
-// ignored. Any other line (another word, a word twice), a percent outside 0..100, a day count outside 1..6
-// or a profile named twice makes the whole file invalid. The error names the
+// profileReserveOwnerName is an account label as the metrics carry it (sanitizeDimension's alphabet).
+var profileReserveOwnerName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,48}$`)
+
+// ParseProfileReserves reads PROFILE=N lines, each optionally followed by last-resort, first-days D and
+// owner NAME in any order: N an integer from 0 to 100, D from 1 to 6, NAME an account label (letters,
+// digits, '.', '_', '-'), a line starting with # a comment, blank lines ignored. Any other line (another
+// word, a word twice), a percent outside 0..100, a day count outside 1..6 or a profile named twice makes the
+// whole file invalid. The error names the
 // line number and what is wrong, never the line's text.
 func ParseProfileReserves(data []byte) (map[string]ProfileReserve, error) {
 	reserves := make(map[string]ProfileReserve)
@@ -125,8 +141,10 @@ func ParseProfileReserves(data []byte) (map[string]ProfileReserve, error) {
 			case rest[0] == profileReserveFirstDays && reserve.FirstDays == 0 && len(rest) > 1 && profileReserveDays.MatchString(rest[1]):
 				reserve.FirstDays, _ = strconv.Atoi(rest[1])
 				rest = rest[2:]
+			case rest[0] == profileReserveOwner && reserve.Owner == "" && len(rest) > 1 && profileReserveOwnerName.MatchString(rest[1]):
+				reserve.Owner, rest = rest[1], rest[2:]
 			default:
-				return nil, fmt.Errorf("line %d: after the percent of %s the only words allowed are %s and %s D (D from 1 to 6), each once", i+1, name, profileReserveLastResort, profileReserveFirstDays)
+				return nil, fmt.Errorf("line %d: after the percent of %s the only words allowed are %s, %s D (D from 1 to 6) and %s NAME, each once", i+1, name, profileReserveLastResort, profileReserveFirstDays, profileReserveOwner)
 			}
 		}
 		if _, seen := reserves[name]; seen {
@@ -157,6 +175,9 @@ func describeProfileReserves(reserves map[string]ProfileReserve) string {
 		}
 		if reserve.FirstDays > 0 {
 			pair += fmt.Sprintf("/%s=%d", profileReserveFirstDays, reserve.FirstDays)
+		}
+		if reserve.Owner != "" {
+			pair += "/" + profileReserveOwner + "=" + reserve.Owner
 		}
 		pairs = append(pairs, pair)
 	}
@@ -285,17 +306,26 @@ func (s *backendSeriesSelector) reserveDaysEndLocked(reserve ProfileReserve, q b
 }
 
 // reservedLocked: the subscription's reserve takes it out of the pool now (past its threshold, not in
-// last-resort mode).
+// last-resort mode). Never for the request of its owner (ownedByRequesterLocked).
 func (s *backendSeriesSelector) reservedLocked(authID string) bool {
 	reserve, past := s.pastReserveLocked(authID)
-	return past && !reserve.LastResort
+	return past && !reserve.LastResort && !s.ownedByRequesterLocked(authID)
 }
 
 // lastResortLocked: the subscription is past its last-resort reserve, so it ranks after every other
-// subscription (but before the API-key backup).
+// subscription (but before the API-key backup). Never for the request of its owner.
 func (s *backendSeriesSelector) lastResortLocked(authID string) bool {
 	reserve, past := s.pastReserveLocked(authID)
-	return past && reserve.LastResort
+	return past && reserve.LastResort && !s.ownedByRequesterLocked(authID)
+}
+
+// ownedByRequesterLocked: the request being picked for (s.requester, set by pick) comes from the client
+// account the subscription's reserve names as its owner.
+func (s *backendSeriesSelector) ownedByRequesterLocked(authID string) bool {
+	if s.requester == "" {
+		return false
+	}
+	return s.profileReserveLocked(authID).Owner == s.requester
 }
 
 // heldLocked: the subscription is out of the pool, by Anthropic's rejection of a real request (a
