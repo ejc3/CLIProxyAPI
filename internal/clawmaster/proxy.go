@@ -901,6 +901,8 @@ func proxyControlPath(method, path string) bool {
 		}
 	}
 	switch path {
+	case "/api/directory/server-urls", "/v1/privacy-consents/checkup":
+		return method == http.MethodGet
 	case "/api/claude_code/notification/preferences", "/api/claude_code/organizations/metrics_enabled",
 		"/api/claude_code/skills", "/api/claude_code_grove", "/api/claude_code_shared_session_transcripts",
 		"/api/directory/plugins", "/api/organization/claude_code_first_token_date", "/api/v2/rum",
