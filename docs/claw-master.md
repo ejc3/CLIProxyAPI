@@ -240,8 +240,10 @@ reset times tie.
 
 **The poll is advisory; Anthropic decides.** The polled weekly figure (and the one in response
 headers) only orders the candidates: a subscription in its ok band before an unknown one, before
-one in its reserve band (90%), before one the poll calls exhausted (100%); within a band, the
-earliest reset first. It never refuses a request and never moves a conversation. On 2026-10-11
+one in its reserve band (90%), before one the poll calls exhausted (100%); within a band, one
+with a limit reset banked first (the poll's `cedar_ember` grants: one that clears the week, or for
+a Fable request one that clears Fable), since its allowance can be given back once used up, then
+the earliest reset. It never refuses a request and never moves a conversation. On 2026-10-11
 every profile polled at 100% and the pool refused every request itself, while a native Claude
 Code session on the same Anthropic account as one of those profiles kept being served. A
 subscription is taken out only by Anthropic's own answer to a real request: a credential-scoped

@@ -504,3 +504,43 @@ func TestALaterResetShortensAGuessedFableHold(t *testing.T) {
 		t.Fatalf("a reset already past ended the hold: %v", got)
 	}
 }
+
+// Within a band a subscription with a limit reset banked comes first, whatever its reset time: used up,
+// it can be given back. A band still outweighs it, a five-hour grant does not count, and a grant that
+// clears only Fable counts for Fable requests alone.
+func TestASubscriptionWithAResetBankedIsDrawnFirstWithinItsBand(t *testing.T) {
+	selector, auths, reset := namedSelector(t)
+	now := reset.Add(-time.Hour)
+	selector.now = func() time.Time { return now }
+	// profile-a resets first, so without grants it is preferred.
+	selector.observeQuota("profile-a", backendWeeklyQuota{known: true, used: 0.3, resetsAt: reset})
+	selector.observeQuota("profile-b", backendWeeklyQuota{known: true, used: 0.3, resetsAt: reset.Add(24 * time.Hour)})
+	requirePickModel(t, selector, auths, "before", testOtherModel, "profile-a")
+
+	selector.observeResetGrants("profile-b", ClaudeResetGrants{FiveHour: 1})
+	requirePickModel(t, selector, auths, "five-hour", testOtherModel, "profile-a")
+
+	selector.observeResetGrants("profile-b", ClaudeResetGrants{Fable: 1})
+	requirePickModel(t, selector, auths, "fable-grant-other", testOtherModel, "profile-a")
+	requirePickModel(t, selector, auths, "fable-grant-fable", testFableModel, "profile-b")
+
+	selector.observeResetGrants("profile-b", ClaudeResetGrants{Weekly: 1})
+	requirePickModel(t, selector, auths, "weekly-grant", testOtherModel, "profile-b")
+
+	// The last poll counts however old it is.
+	now = now.Add(2 * resetGrantsMaxAge)
+	requirePickModel(t, selector, auths, "old-poll", testOtherModel, "profile-b")
+
+	// In its reserve band it comes after one in the ok band.
+	selector.observeQuota("profile-b", backendWeeklyQuota{known: true, used: 0.95, resetsAt: reset.Add(24 * time.Hour)})
+	requirePickModel(t, selector, auths, "reserve-band", testOtherModel, "profile-a")
+
+	// Claimed (none left), it ranks by its reset again.
+	if !selector.observePolledQuota("profile-b", backendWeeklyQuota{known: true, used: 0.3, resetsAt: reset.Add(24 * time.Hour)}, selector.quotaPollRevision("profile-b")) {
+		t.Fatal("the poll after the claim was not applied")
+	}
+	selector.observeResetGrants("profile-b", ClaudeResetGrants{Weekly: 1})
+	requirePickModel(t, selector, auths, "back-in-band", testOtherModel, "profile-b")
+	selector.observeResetGrants("profile-b", ClaudeResetGrants{})
+	requirePickModel(t, selector, auths, "claimed", testOtherModel, "profile-a")
+}
