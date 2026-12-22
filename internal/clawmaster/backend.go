@@ -1312,11 +1312,15 @@ func (s *backendSeriesSelector) rankedCandidatesLocked(auths []*coreauth.Auth, e
 
 // bankedResetLocked is whether the subscription's last usage poll found a limit reset banked that would give
 // this request's allowance back: one that clears the week, or for a Fable request also one that clears only
-// Fable. It reads the last poll whatever its age: grants change only when claimed or ended, and a poll
-// paused after a 429 should not reorder the rest. No poll that read them means none.
+// Fable. It reads the last poll that reported grants up to resetGrantsRankMaxAge old, longer than the
+// dashboard's resetGrantsMaxAge so a poll paused after a 429 does not reorder the rest, but bounded so a
+// failing poll, or one answered without the grants, cannot keep a claimed or ended grant. None read means none.
 func (s *backendSeriesSelector) bankedResetLocked(authID string, fable bool) bool {
-	grants := s.resetGrants[authID].grants
-	return grants.Weekly > 0 || fable && grants.Fable > 0
+	polled, known := s.resetGrants[authID]
+	if !known || s.nowOrReal().Sub(polled.at) > resetGrantsRankMaxAge {
+		return false
+	}
+	return polled.grants.Weekly > 0 || fable && polled.grants.Fable > 0
 }
 
 // backendQuotaBandRank: lower is preferred. Unknown sits after ok (a measured allowance beats a guess)

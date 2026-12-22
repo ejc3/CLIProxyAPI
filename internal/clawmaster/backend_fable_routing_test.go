@@ -506,11 +506,11 @@ func TestALaterResetShortensAGuessedFableHold(t *testing.T) {
 }
 
 // Within a band a subscription with a limit reset banked comes first, whatever its reset time: used up,
-// it can be given back. A band still outweighs it, a five-hour grant does not count, and a grant that
-// clears only Fable counts for Fable requests alone.
+// it can be given back. A band still outweighs it, a five-hour grant does not count, a grant that
+// clears only Fable counts for Fable requests alone, and a count no poll has repeated for an hour lapses.
 func TestASubscriptionWithAResetBankedIsDrawnFirstWithinItsBand(t *testing.T) {
 	selector, auths, reset := namedSelector(t)
-	now := reset.Add(-time.Hour)
+	now := reset.Add(-3 * time.Hour) // the steps below move it 90 minutes, still before either reset
 	selector.now = func() time.Time { return now }
 	// profile-a resets first, so without grants it is preferred.
 	selector.observeQuota("profile-a", backendWeeklyQuota{known: true, used: 0.3, resetsAt: reset})
@@ -527,9 +527,13 @@ func TestASubscriptionWithAResetBankedIsDrawnFirstWithinItsBand(t *testing.T) {
 	selector.observeResetGrants("profile-b", ClaudeResetGrants{Weekly: 1})
 	requirePickModel(t, selector, auths, "weekly-grant", testOtherModel, "profile-b")
 
-	// The last poll counts however old it is.
+	// A poll older than the dashboard's limit still counts, so a paused poll does not reorder the pool;
+	// one older than resetGrantsRankMaxAge no longer does.
 	now = now.Add(2 * resetGrantsMaxAge)
 	requirePickModel(t, selector, auths, "old-poll", testOtherModel, "profile-b")
+	now = now.Add(resetGrantsRankMaxAge)
+	requirePickModel(t, selector, auths, "stale-poll", testOtherModel, "profile-a")
+	selector.observeResetGrants("profile-b", ClaudeResetGrants{Weekly: 1})
 
 	// In its reserve band it comes after one in the ok band.
 	selector.observeQuota("profile-b", backendWeeklyQuota{known: true, used: 0.95, resetsAt: reset.Add(24 * time.Hour)})
