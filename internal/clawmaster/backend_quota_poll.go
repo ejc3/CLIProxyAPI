@@ -152,6 +152,10 @@ func (s *backendSeriesSelector) observeFiveHourLimit(authID string, limited bool
 // poll intervals, so a failing poll, or one answered without the grants, cannot keep an old count.
 const resetGrantsMaxAge = 15 * time.Minute
 
+// resetGrantsRankMaxAge is how long a banked-reset count still orders the subscriptions (bankedResetLocked):
+// several of the longest poll pauses after a 429 (backendQuotaPollMaxBackoff).
+const resetGrantsRankMaxAge = time.Hour
+
 // polledResetGrants is an account's banked resets and when a poll read them.
 type polledResetGrants struct {
 	grants ClaudeResetGrants

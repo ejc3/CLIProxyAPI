@@ -728,12 +728,14 @@ type backendSeriesCandidate struct {
 	lastResort bool
 	// owned: the request's own subscription (ownedByRequesterLocked), so before every other candidate
 	owned bool
+	// banked: it has a limit reset to claim (bankedResetLocked), so before the others of its band
+	banked bool
 }
 
 // backendSeriesSelector picks the subscription for a request. The usage poll (and the weekly
 // figures in response headers) only ORDER the candidates: a subscription in its ok band before one in
-// its reserve band before one the poll calls exhausted, and within a band the one whose weekly
-// allocation resets first. The poll never refuses a request and never moves a conversation: Anthropic
+// its reserve band before one the poll calls exhausted, and within a band one with a limit reset banked,
+// then the one whose weekly allocation resets first. The poll never refuses a request and never moves a conversation: Anthropic
 // served at a polled weekly 100% (2026-10-11, the same account native and through the pool), so the
 // figure is advisory and the enforcement point is Anthropic's answer to a real request. Only that
 // answer takes a subscription out: a 429 carrying anthropic-ratelimit-unified-status: rejected
@@ -1260,8 +1262,9 @@ func (s *backendSeriesSelector) preferredAuthWithAvailabilityLocked(auths []*cor
 
 // rankedCandidatesLocked is every configured subscription that Anthropic has not rejected (no real 429
 // in force) and no profile reserve holds out, best first. The poll orders them and excludes none: ok
-// band, then unknown, then reserve, then what the poll calls exhausted; within a band, the earliest weekly reset first, then the
-// configured order. A subscription past its last-resort reserve comes after every other one. The request's
+// band, then unknown, then reserve, then what the poll calls exhausted; within a band, one with a limit reset banked
+// first (bankedResetLocked: used up, it can be reset, so its allowance is the one to spend), then the earliest
+// weekly reset, then the configured order. A subscription past its last-resort reserve comes after every other one. The request's
 // own subscription (its reserve names the request's account as owner) comes before every other one. For a Fable request, a subscription Anthropic refused Fable is left out too, and the
 // Fable allowance ranks alongside the week: the worse of the two bands first, then the Fable band.
 func (s *backendSeriesSelector) rankedCandidatesLocked(auths []*coreauth.Auth, excludedAuthID string, availableOnly, fable bool) []backendSeriesCandidate {
@@ -1274,7 +1277,7 @@ func (s *backendSeriesSelector) rankedCandidatesLocked(auths []*coreauth.Auth, e
 			continue
 		}
 		candidate := backendSeriesCandidate{auth: &coreauth.Auth{ID: authID, Provider: s.provider}, quota: s.currentQuotaLocked(authID), order: order,
-			lastResort: s.lastResortLocked(authID), owned: s.ownedByRequesterLocked(authID)}
+			lastResort: s.lastResortLocked(authID), owned: s.ownedByRequesterLocked(authID), banked: s.bankedResetLocked(authID, fable)}
 		if fable {
 			candidate.fableBand = s.fableBandRankLocked(authID)
 		}
@@ -1299,9 +1302,25 @@ func (s *backendSeriesSelector) rankedCandidatesLocked(auths []*coreauth.Auth, e
 		if bi != bj {
 			return bi < bj
 		}
+		if ranked[i].banked != ranked[j].banked {
+			return ranked[i].banked
+		}
 		return backendQuotaBefore(ranked[i], ranked[j])
 	})
 	return ranked
+}
+
+// bankedResetLocked is whether the subscription's last usage poll found a limit reset banked that would give
+// this request's allowance back: one that clears the week, or for a Fable request also one that clears only
+// Fable. It reads the last poll that reported grants up to resetGrantsRankMaxAge old, longer than the
+// dashboard's resetGrantsMaxAge so a poll paused after a 429 does not reorder the rest, but bounded so a
+// failing poll, or one answered without the grants, cannot keep a claimed or ended grant. None read means none.
+func (s *backendSeriesSelector) bankedResetLocked(authID string, fable bool) bool {
+	polled, known := s.resetGrants[authID]
+	if !known || s.nowOrReal().Sub(polled.at) > resetGrantsRankMaxAge {
+		return false
+	}
+	return polled.grants.Weekly > 0 || fable && polled.grants.Fable > 0
 }
 
 // backendQuotaBandRank: lower is preferred. Unknown sits after ok (a measured allowance beats a guess)
