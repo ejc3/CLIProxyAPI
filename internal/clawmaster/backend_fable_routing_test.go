@@ -615,3 +615,87 @@ func TestAnOwnersConversationDoesNotLeaveForABankedReset(t *testing.T) {
 	requireBackendSeriesPickWith(t, selector, own, auths, "profile-a")
 	requireBackendSeriesPickWith(t, selector, visiting, auths, "profile-b")
 }
+
+// The move for a banked reset never fights another rule: whatever the models a conversation mixes, it settles.
+func TestAMoveForABankedResetDoesNotBounce(t *testing.T) {
+	lastResort := ProfileReserve{Percent: 100, LastResort: true}
+	fableOut := func(selector *backendSeriesSelector, now time.Time) {
+		selector.observeFableRejection("profile-b", fableRefusalHeaders(now.Add(36*time.Hour)))
+	}
+	fablePolledOut := func(selector *backendSeriesSelector, now time.Time) {
+		selector.observeFableHeaders("profile-b", ClaudeFableQuota{UsedFraction: 1, ResetsAt: now.Add(36 * time.Hour)})
+	}
+	for _, c := range []struct {
+		name    string
+		reserve ProfileReserve
+		a, b    ClaudeResetGrants
+		age     time.Duration
+		setup   func(*backendSeriesSelector, time.Time)
+	}{
+		{name: "last resort with a Fable reset", reserve: lastResort, b: ClaudeResetGrants{Fable: 1}},
+		{name: "last resort with an older poll", reserve: lastResort, b: ClaudeResetGrants{Weekly: 1}, age: resetGrantsLiftMaxAge + time.Minute},
+		{name: "Fable refused", b: ClaudeResetGrants{Weekly: 1}, setup: fableOut},
+		{name: "Fable polled used up", b: ClaudeResetGrants{Weekly: 1}, setup: fablePolledOut},
+		{name: "Fable polled used up, the other has a Fable reset", a: ClaudeResetGrants{Fable: 1}, b: ClaudeResetGrants{Weekly: 1}, setup: fablePolledOut},
+		{name: "a Fable reset only", b: ClaudeResetGrants{Fable: 1}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			logs := captureLogs(t, "info")
+			selector, auths, reset := namedSelector(t)
+			now := reset.Add(-3 * time.Hour)
+			selector.now = func() time.Time { return now }
+			selector.reserveFor = func(name string) ProfileReserve {
+				if name == "claude-secondary" {
+					return c.reserve
+				}
+				return ProfileReserve{}
+			}
+			selector.observeQuota("profile-a", backendWeeklyQuota{known: true, used: 0.3, resetsAt: reset})
+			selector.observeQuota("profile-b", backendWeeklyQuota{known: true, used: 0.3, resetsAt: reset.Add(24 * time.Hour)})
+			requirePickModel(t, selector, auths, "conv", testOtherModel, "profile-a")
+			selector.observeResetGrants("profile-a", c.a)
+			selector.observeResetGrants("profile-b", c.b)
+			if c.setup != nil {
+				c.setup(selector, now)
+			}
+			now = now.Add(c.age)
+			for range 3 {
+				requirePickModel(t, selector, auths, "conv", testFableModel, "profile-a")
+				requirePickModel(t, selector, auths, "conv", testOtherModel, "profile-a")
+			}
+			if out := logs.String(); strings.Contains(out, "inference account switched") {
+				t.Fatalf("the conversation moved:\n%s", out)
+			}
+		})
+	}
+}
+
+// A move for a banked reset waits while another request of the conversation is running: the new request is
+// served where the conversation is, not refused, and the move happens once the first has finished.
+func TestAMoveForABankedResetWaitsForARunningRequest(t *testing.T) {
+	credentials, auths := backendSessionStoreFixture(t)
+	selector := backendPersistedSelector(t, credentials, auths, "")
+	opts := backendAPIBackupTestOptions("overlap", false)
+	first := withBackendAttempt(t.Context())
+	picked, err := selector.Pick(first, "claude", backendAuthSelectionModel, opts, auths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitBackendRouteAttempt(first, picked.ID)
+	other := auths[1].ID
+	if picked.ID == other {
+		other = auths[0].ID
+	}
+	selector.observeResetGrants(other, ClaudeResetGrants{Weekly: 1})
+	second := withBackendAttempt(t.Context())
+	got, err := selector.Pick(second, "claude", backendAuthSelectionModel, opts, auths)
+	if err != nil || got == nil || got.ID != picked.ID {
+		t.Fatalf("overlapping request: %v, %v; want it served on %s", got, err, picked.ID)
+	}
+	releaseBackendRouteAttempt(second)
+	releaseBackendRouteAttempt(first)
+	got, err = selector.Pick(withBackendAttempt(t.Context()), "claude", backendAuthSelectionModel, opts, auths)
+	if err != nil || got == nil || got.ID != other {
+		t.Fatalf("after the first finished: %v, %v; want a move to %s", got, err, other)
+	}
+}

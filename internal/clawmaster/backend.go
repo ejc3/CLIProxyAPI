@@ -956,11 +956,15 @@ func (s *backendSeriesSelector) pick(ctx context.Context, provider, model string
 						return s.bindSessionLocked(ctx, sessionID, next)
 					}
 				}
-				// A self-contained request leaves a subscription with no limit reset to claim for one to drain
-				// (switch reason "banked_reset"), except its owner's from their own.
-				if switchable && !s.drainLocked(boundID, fable) && !s.ownedByRequesterLocked(boundID) {
-					if next := s.preferredUsableAuthLocked(ctx, availabilityModel, opts, auths, boundID); next != nil && s.drainLocked(next.ID, fable) {
-						return s.bindSessionLocked(ctx, sessionID, next)
+				// A self-contained request leaves a subscription with no weekly limit reset to claim for one to
+				// drain (switch reason "banked_reset"), except its owner's from their own. The move can wait:
+				// when it cannot be made now (another request of the conversation is still running), the
+				// conversation is served where it is.
+				if switchable && !s.drainLocked(boundID, false) && !s.ownedByRequesterLocked(boundID) {
+					if next := s.preferredUsableAuthLocked(ctx, availabilityModel, opts, auths, boundID); next != nil && s.drainTargetLocked(next.ID) {
+						if moved, errMove := s.bindSessionLocked(ctx, sessionID, next); errMove == nil {
+							return moved, nil
+						}
 					}
 				}
 				picked, err := s.pickAuthLocked(ctx, model, opts, bound)
@@ -1338,6 +1342,15 @@ func (s *backendSeriesSelector) drainLocked(authID string, fable bool) bool {
 	return s.bankedResetLocked(authID, fable) &&
 		quotaBand(s.currentQuotaLocked(authID)) != "exhausted" &&
 		(!fable || s.fableBandRankLocked(authID) < backendExhaustedBandRank)
+}
+
+// drainTargetLocked is whether running conversations move to the subscription to drain it. The answer must not
+// depend on the request, or a conversation that mixes models would move back and forth: only a weekly reset
+// counts, and a subscription whose Fable allowance is used up takes new conversations only. Nor does one past
+// its last-resort reserve count, since conversations leave that one (pick).
+func (s *backendSeriesSelector) drainTargetLocked(authID string) bool {
+	return s.drainLocked(authID, false) && !s.lastResortLocked(authID) &&
+		!s.fableBlockedLocked(authID) && s.fableBandRankLocked(authID) < backendExhaustedBandRank
 }
 
 // backendExhaustedBandRank is the rank of a band the poll calls exhausted.

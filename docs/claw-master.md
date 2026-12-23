@@ -257,9 +257,12 @@ polled weekly figure (or always, at 100).
 banked (its `cedar_ember` grants: one that clears the week, or for a Fable request one that clears
 Fable), the subscription comes before every one without, whatever its band, until the poll calls it
 exhausted; it then waits for the claim (`claw-master reset`, below) behind the rest. A self-contained
-conversation on a subscription with no reset to claim moves to it at its next request (switch reason
-`banked_reset`), which costs that conversation its prompt cache once; opaque state stays, and so does an
-owner's conversation on their own subscription. No list of profiles is kept for this.
+conversation on a subscription with no weekly reset to claim moves to one that has one at its next request
+(switch reason `banked_reset`), or later when another of its requests is still running. Each move costs the
+conversation its prompt cache, and its first opaque child is refused, as after any move. Opaque state
+stays, and so does an owner's conversation on their own subscription. Running conversations do not move
+for a Fable-only reset, to a subscription whose Fable allowance is used up, or to one past its last-resort
+reserve, so one that mixes models does not go back and forth. No list of profiles is kept for this.
 
 ### Holding part of a subscription out of the pool: `--profile-reserve-file`
 
