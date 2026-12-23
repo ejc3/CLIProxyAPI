@@ -959,12 +959,15 @@ func (s *backendSeriesSelector) pick(ctx context.Context, provider, model string
 				// A self-contained request leaves a subscription with no weekly limit reset to claim for one to
 				// drain (switch reason "banked_reset"), except its owner's from their own. The move can wait:
 				// when it cannot be made now (another request of the conversation is still running), the
-				// conversation is served where it is.
+				// conversation is served where it is. It never asks Anthropic for the subscription's identity,
+				// which would hold every request up: the first new conversation there does (originKnownLocked).
 				if switchable && !s.drainLocked(boundID, false) && !s.ownedByRequesterLocked(boundID) {
-					if next := s.preferredUsableAuthLocked(ctx, availabilityModel, opts, auths, boundID); next != nil && s.drainTargetLocked(next.ID) {
-						if moved, errMove := s.bindSessionLocked(ctx, sessionID, next); errMove == nil {
+					if next := s.preferredUsableAuthLocked(ctx, availabilityModel, opts, auths, boundID); next != nil && s.drainTargetLocked(next.ID) && s.originKnownLocked(next) {
+						moved, errMove := s.bindSessionLocked(ctx, sessionID, next)
+						if errMove == nil {
 							return moved, nil
 						}
+						lg().Debug("move for a banked reset put off", "session", sessionTag(sessionID), "to", s.profileNameLocked(next.ID), "error", errMove)
 					}
 				}
 				picked, err := s.pickAuthLocked(ctx, model, opts, bound)

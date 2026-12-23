@@ -699,3 +699,46 @@ func TestAMoveForABankedResetWaitsForARunningRequest(t *testing.T) {
 		t.Fatalf("after the first finished: %v, %v; want a move to %s", got, err, other)
 	}
 }
+
+// A move for a banked reset never looks an identity up: a failing lookup would hold every request up.
+func TestAMoveForABankedResetNeverLooksUpAnIdentity(t *testing.T) {
+	credentials, auths := backendSessionStoreFixture(t)
+	selector := backendPersistedSelector(t, credentials, auths, "")
+	opts := backendAPIBackupTestOptions("identity", false)
+	attempt := withBackendAttempt(t.Context())
+	picked, err := selector.Pick(attempt, "claude", backendAuthSelectionModel, opts, auths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseBackendRouteAttempt(attempt)
+	other := auths[1]
+	if picked.ID == other.ID {
+		other = auths[0]
+	}
+	delete(other.Metadata, "account_uuid")
+	lookups := 0
+	selector.prepareIdentity = func(context.Context, *coreauth.Auth) (*coreauth.Auth, error) {
+		lookups++
+		return nil, errors.New("unreachable")
+	}
+	selector.observeResetGrants(other.ID, ClaudeResetGrants{Weekly: 1})
+	got, err := selector.Pick(withBackendAttempt(t.Context()), "claude", backendAuthSelectionModel, opts, auths)
+	if err != nil || got == nil || got.ID != picked.ID || lookups != 0 {
+		t.Fatalf("got %v, %v after %d lookups; want it served on %s with none", got, err, lookups, picked.ID)
+	}
+}
+
+// A conversation that leaves because Anthropic refused it Fable is not logged as moved for the reset.
+func TestLeavingARefusedSubscriptionIsNotLoggedAsABankedReset(t *testing.T) {
+	logs := captureLogs(t, "info")
+	selector, auths, reset := namedSelector(t)
+	now := reset.Add(-3 * time.Hour)
+	selector.now = func() time.Time { return now }
+	requirePickModel(t, selector, auths, "conv", testFableModel, "profile-a")
+	selector.observeFableRejection("profile-a", fableRefusalHeaders(now.Add(36*time.Hour)))
+	selector.observeResetGrants("profile-b", ClaudeResetGrants{Weekly: 1})
+	requirePickModel(t, selector, auths, "conv", testFableModel, "profile-b")
+	if out := logs.String(); !strings.Contains(out, "reason=rebalanced") || strings.Contains(out, "reason=banked_reset") {
+		t.Fatalf("want the move logged as rebalanced:\n%s", out)
+	}
+}
