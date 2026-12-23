@@ -312,6 +312,15 @@ self-contained conversation of the owner's on another subscription moves to it a
 the owner too, and the owner's requests then go to the rest of the pool. A request without a labelled
 account never counts as an owner's. `PROFILE=0 owner NAME` is owner preference with no reserve.
 
+**A banked weekly reset lifts every reserve.** While a usage poll of the last 15 minutes
+found a weekly limit reset banked, its reserve of any kind (`N`, `last-resort`, `first-days D`) does not
+apply. The profile is in the pool under the ordinary rules, so as a profile with a reset to claim it is
+drawn before the others of its band. A banked reset is lost unless the week is used up and the reset is
+claimed before it expires; claiming it gives the week back, and the reserve applies again. A Fable-only or
+five-hour reset does not lift a reserve, and owner preference is unchanged. An opaque conversation that
+started on the profile during the lift is refused once the reserve applies again, as after `first-days`. The log says `profile reserve
+lifted: a weekly limit reset is banked` when the lift starts.
+
 Without the mode word, out by its reserve behaves as out by Anthropic's credential-scoped `429`:
 
 - New conversations do not select it, and a self-contained request bound to it moves to the

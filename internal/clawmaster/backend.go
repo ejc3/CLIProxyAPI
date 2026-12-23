@@ -791,7 +791,7 @@ type backendSeriesSelector struct {
 
 	// reserveFor is the configured reserve of a profile name (profile_reserve.go); nil reads the reserves
 	// loaded from --profile-reserve-file. reserveState is what a reserve does to each subscription now
-	// ("out" or "last-resort"), for the once-per-change log line; lastResortInUse, which last-resort
+	// ("out", "last-resort" or "banked"), for the once-per-change log line; lastResortInUse, which last-resort
 	// subscriptions have taken requests since that was last logged.
 	reserveFor func(profile string) ProfileReserve
 	// requester is the labelled client account (requestAccountLabel) of the request pick is choosing for,

@@ -3,6 +3,7 @@ package clawmaster
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -834,5 +835,57 @@ func TestRoutingReadsTheAccountLabelsWithoutTelemetry(t *testing.T) {
 	}
 	if got := requestAccountLabel(plainRequest("s").OriginalRequest); got != "" {
 		t.Fatalf("a request with no account: %q", got)
+	}
+}
+
+// A weekly limit reset banked lifts every kind of reserve (full, first-days, last resort) until it is claimed:
+// the reset is lost unless the week is used up and the reset claimed before it expires. A Fable-only or
+// five-hour reset, or a poll older than resetGrantsMaxAge, does not lift it.
+func TestAReserveIsLiftedWhileAWeeklyResetIsBanked(t *testing.T) {
+	for _, reserve := range []ProfileReserve{{Percent: 100}, {Percent: 80}, {Percent: 100, FirstDays: 5}, {Percent: 100, LastResort: true}} {
+		logs := captureLogs(t, "info")
+		selector, auths, reset := namedSelector(t)
+		selector.reserveFor = func(name string) ProfileReserve {
+			if name == "claude-primary" {
+				return reserve
+			}
+			return ProfileReserve{}
+		}
+		clock := reset.Add(-3 * time.Hour)
+		selector.now = func() time.Time { return clock }
+		selector.observeQuota("profile-a", backendWeeklyQuota{known: true, used: 0.3, resetsAt: reset.Add(4 * 24 * time.Hour)})
+		selector.observeQuota("profile-b", backendWeeklyQuota{known: true, used: 0.3, resetsAt: reset})
+		step := func(name, want string) {
+			t.Helper()
+			requireBackendSeriesPickWith(t, selector, plainRequest(fmt.Sprintf("%+v-%s", reserve, name)), auths, want)
+		}
+		step("held", "profile-b")
+		selector.observeResetGrants("profile-a", ClaudeResetGrants{FiveHour: 1, Fable: 1})
+		step("fable-and-five-hour", "profile-b")
+		selector.observeResetGrants("profile-a", ClaudeResetGrants{Weekly: 1})
+		step("weekly", "profile-a")
+		if out := logs.String(); !strings.Contains(out, "profile reserve lifted: a weekly limit reset is banked") {
+			t.Fatalf("%+v: the lift was not logged:\n%s", reserve, out)
+		}
+		// A conversation bound to the lifted subscription stays on it.
+		bound := plainRequest(fmt.Sprintf("%+v-bound", reserve))
+		bindSession(selector, bound, "profile-a")
+		requireBackendSeriesPickWith(t, selector, bound, auths, "profile-a")
+		clock = clock.Add(resetGrantsMaxAge)
+		step("old-poll", "profile-a")
+		clock = clock.Add(time.Minute)
+		step("stale-poll", "profile-b")
+		selector.observeResetGrants("profile-a", ClaudeResetGrants{Weekly: 1})
+		step("polled-again", "profile-a")
+		selector.observeResetGrants("profile-a", ClaudeResetGrants{})
+		step("claimed", "profile-b")
+		entered := "profile held in reserve: out of the pool"
+		if reserve.LastResort {
+			entered = "profile past its reserve: used only as a last resort"
+		}
+		// Before the first poll, after the stale one, and after the claim.
+		if got := strings.Count(logs.String(), entered); got != 3 {
+			t.Fatalf("%+v: the reserve was logged as applying %d times, want 3:\n%s", reserve, got, logs.String())
+		}
 	}
 }
