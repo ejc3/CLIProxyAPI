@@ -962,7 +962,7 @@ func (s *backendSeriesSelector) pick(ctx context.Context, provider, model string
 				// conversation is served where it is. It never asks Anthropic for the subscription's identity,
 				// which would hold every request up: the first new conversation there does (originKnownLocked).
 				if switchable && !s.drainLocked(boundID, false) && !s.ownedByRequesterLocked(boundID) {
-					if next := s.preferredUsableAuthLocked(ctx, availabilityModel, opts, auths, boundID); next != nil && s.drainTargetLocked(next.ID) && s.originKnownLocked(next) {
+					if next := s.drainTargetForLocked(ctx, availabilityModel, opts, auths, boundID); next != nil {
 						moved, errMove := s.bindSessionLocked(ctx, sessionID, next)
 						if errMove == nil {
 							return moved, nil
@@ -1354,6 +1354,22 @@ func (s *backendSeriesSelector) drainLocked(authID string, fable bool) bool {
 func (s *backendSeriesSelector) drainTargetLocked(authID string) bool {
 	return s.drainLocked(authID, false) && !s.lastResortLocked(authID) &&
 		!s.fableBlockedLocked(authID) && s.fableBandRankLocked(authID) < backendExhaustedBandRank
+}
+
+// drainTargetForLocked is the best-ranked subscription this request's conversation can move to for a banked
+// reset (drainTargetLocked, its identity known), nil when there is none. It looks past better-ranked ones that
+// take new conversations only.
+func (s *backendSeriesSelector) drainTargetForLocked(ctx context.Context, model string, opts coreexecutor.Options, auths []*coreauth.Auth, boundID string) *coreauth.Auth {
+	available := backendSeriesAvailableAuths(ctx, s.provider, model, opts, auths)
+	for _, candidate := range s.rankedCandidatesLocked(available, boundID, true, isFableModel(model)) {
+		if !s.drainTargetLocked(candidate.auth.ID) {
+			continue
+		}
+		if next := backendSeriesAuthByID(available, s.provider, candidate.auth.ID); next != nil && s.originKnownLocked(next) {
+			return next
+		}
+	}
+	return nil
 }
 
 // backendExhaustedBandRank is the rank of a band the poll calls exhausted.

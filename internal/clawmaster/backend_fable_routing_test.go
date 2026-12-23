@@ -742,3 +742,24 @@ func TestLeavingARefusedSubscriptionIsNotLoggedAsABankedReset(t *testing.T) {
 		t.Fatalf("want the move logged as rebalanced:\n%s", out)
 	}
 }
+
+// A better-ranked subscription that takes new conversations only (its Fable allowance is used up) does not hide
+// the next one with a weekly reset to claim.
+func TestAMoveForABankedResetLooksPastOneThatTakesNoMoves(t *testing.T) {
+	selector, auths, reset := namedSelector(t)
+	selector.authIDs = append(selector.authIDs, "profile-c")
+	selector.names["profile-c"] = "claude-tertiary"
+	auths = append(auths, backendSeriesTestAuth("profile-c", "claude"))
+	for i, id := range selector.authIDs {
+		selector.observeQuota(id, backendWeeklyQuota{known: true, used: 0.3, resetsAt: reset.Add(time.Duration(i) * 24 * time.Hour)})
+	}
+	requirePickModel(t, selector, auths, "conv", testOtherModel, "profile-a")
+	selector.observeFableHeaders("profile-b", ClaudeFableQuota{UsedFraction: 1, ResetsAt: reset.Add(24 * time.Hour)})
+	selector.observeResetGrants("profile-b", ClaudeResetGrants{Weekly: 1})
+	selector.observeResetGrants("profile-c", ClaudeResetGrants{Weekly: 1})
+	requirePickModel(t, selector, auths, "new", testOtherModel, "profile-b")
+	for range 3 {
+		requirePickModel(t, selector, auths, "conv", testOtherModel, "profile-c")
+		requirePickModel(t, selector, auths, "conv", testFableModel, "profile-c")
+	}
+}
