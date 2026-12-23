@@ -42,6 +42,10 @@ const profileReserveRetryAfter = time.Hour
 // profileReserveLastResort is the mode word for PROFILE=N last-resort.
 const profileReserveLastResort = "last-resort"
 
+// profileReserveBanked is the reserve state (not a file word) of a subscription whose reserve is lifted
+// while a weekly limit reset is banked (pastReserveLocked).
+const profileReserveBanked = "banked"
+
 // profileReserveFirstDays is the word for PROFILE=N first-days D: the reserve applies only in the first D
 // days (1 to 6) of each weekly window.
 const profileReserveFirstDays = "first-days"
@@ -277,7 +281,10 @@ func (s *backendSeriesSelector) profileReserveLocked(authID string) ProfileReser
 // reserve of 100, else once the weekly usage the poll and response headers report reaches (100 - N)% of
 // the allowance. An unknown weekly figure is not past it (the poll stays advisory otherwise), and the
 // week's reset (currentQuotaLocked starts a new week at 0) brings it back. A first-days reserve is never
-// past after its days (reserveDaysEndLocked). A change is logged once.
+// past after its days (reserveDaysEndLocked), nor while its last usage poll found a weekly limit reset
+// banked (bankedResetLocked): that reset is lost unless the week is used up and the reset claimed before
+// it expires, so the pool drains the subscription first and the claim gives its owner the week back. A
+// change is logged once.
 func (s *backendSeriesSelector) pastReserveLocked(authID string) (ProfileReserve, bool) {
 	reserve := s.profileReserveLocked(authID)
 	q := s.currentQuotaLocked(authID)
@@ -286,9 +293,12 @@ func (s *backendSeriesSelector) pastReserveLocked(authID string) (ProfileReserve
 		past = false
 	}
 	state := ""
-	if past && reserve.LastResort {
+	switch {
+	case past && s.bankedResetLocked(authID, false):
+		past, state = false, profileReserveBanked
+	case past && reserve.LastResort:
 		state = profileReserveLastResort
-	} else if past {
+	case past:
 		state = "out"
 	}
 	s.noteReserveLocked(authID, state, reserve, q)
@@ -387,7 +397,7 @@ func (s *backendSeriesSelector) reserveRefusalLocked(authID string) *backendRefu
 }
 
 // noteReserveLocked logs, once per change, a subscription entering reserve-out or last-resort, or leaving
-// either. state is "", "out" or "last-resort".
+// either, or lifted while a weekly reset is banked. state is "", "out", "last-resort" or "banked".
 func (s *backendSeriesSelector) noteReserveLocked(authID, state string, reserve ProfileReserve, q backendWeeklyQuota) {
 	if s.reserveState == nil {
 		if state == "" {
@@ -410,6 +420,10 @@ func (s *backendSeriesSelector) noteReserveLocked(authID, state string, reserve 
 	case profileReserveLastResort:
 		s.reserveState[authID] = state
 		lg().Info("profile past its reserve: used only as a last resort", fields...)
+	case profileReserveBanked:
+		s.reserveState[authID] = state
+		delete(s.lastResortInUse, authID)
+		lg().Info("profile reserve lifted: a weekly limit reset is banked", fields...)
 	default:
 		delete(s.reserveState, authID)
 		delete(s.lastResortInUse, authID)
