@@ -505,10 +505,10 @@ func TestALaterResetShortensAGuessedFableHold(t *testing.T) {
 	}
 }
 
-// Within a band a subscription with a limit reset banked comes first, whatever its reset time: used up,
-// it can be given back. A band still outweighs it, a five-hour grant does not count, a grant that
+// A subscription with a limit reset banked and allowance left comes first, whatever its band and reset time:
+// used up, it can be given back. One the poll calls exhausted comes last, a five-hour grant does not count, a grant that
 // clears only Fable counts for Fable requests alone, and a count no poll has repeated for an hour lapses.
-func TestASubscriptionWithAResetBankedIsDrawnFirstWithinItsBand(t *testing.T) {
+func TestASubscriptionWithAResetBankedIsDrawnFirst(t *testing.T) {
 	selector, auths, reset := namedSelector(t)
 	now := reset.Add(-3 * time.Hour) // the steps below move it 90 minutes, still before either reset
 	selector.now = func() time.Time { return now }
@@ -535,9 +535,11 @@ func TestASubscriptionWithAResetBankedIsDrawnFirstWithinItsBand(t *testing.T) {
 	requirePickModel(t, selector, auths, "stale-poll", testOtherModel, "profile-a")
 	selector.observeResetGrants("profile-b", ClaudeResetGrants{Weekly: 1})
 
-	// In its reserve band it comes after one in the ok band.
+	// In its reserve band it is still drained first, to the end; exhausted, it waits for its claim behind the rest.
 	selector.observeQuota("profile-b", backendWeeklyQuota{known: true, used: 0.95, resetsAt: reset.Add(24 * time.Hour)})
-	requirePickModel(t, selector, auths, "reserve-band", testOtherModel, "profile-a")
+	requirePickModel(t, selector, auths, "reserve-band", testOtherModel, "profile-b")
+	selector.observeQuota("profile-b", backendWeeklyQuota{known: true, used: 1, resetsAt: reset.Add(24 * time.Hour)})
+	requirePickModel(t, selector, auths, "exhausted", testOtherModel, "profile-a")
 
 	// Claimed (none left), it ranks by its reset again.
 	if !selector.observePolledQuota("profile-b", backendWeeklyQuota{known: true, used: 0.3, resetsAt: reset.Add(24 * time.Hour)}, selector.quotaPollRevision("profile-b")) {
@@ -547,4 +549,69 @@ func TestASubscriptionWithAResetBankedIsDrawnFirstWithinItsBand(t *testing.T) {
 	requirePickModel(t, selector, auths, "back-in-band", testOtherModel, "profile-b")
 	selector.observeResetGrants("profile-b", ClaudeResetGrants{})
 	requirePickModel(t, selector, auths, "claimed", testOtherModel, "profile-a")
+}
+
+// A self-contained conversation leaves a subscription with no limit reset to claim for one to drain, once, and
+// stays there. It does not move for a grant that does not cover its model, off another subscription to drain,
+// onto one used up, or off its owner's own; opaque state never moves.
+func TestAConversationMovesToASubscriptionWithAResetBanked(t *testing.T) {
+	logs := captureLogs(t, "info")
+	selector, auths, reset := namedSelector(t)
+	later := reset.Add(24 * time.Hour)
+	selector.observeQuota("profile-a", backendWeeklyQuota{known: true, used: 0.3, resetsAt: reset})
+	selector.observeQuota("profile-b", backendWeeklyQuota{known: true, used: 0.3, resetsAt: later})
+	pick := func(name string, opts coreexecutor.Options, want string) {
+		t.Helper()
+		got, err := selector.Pick(withBackendAttempt(t.Context()), "claude", testOtherModel, opts, auths)
+		if err != nil || got == nil || got.ID != want {
+			t.Fatalf("%s: picked %v, %v; want %s", name, got, err, want)
+		}
+	}
+	running, opaque := plainRequest("running"), opaqueRequest("opaque")
+	pick("start", running, "profile-a")
+	bindSession(selector, opaque, "profile-a")
+
+	selector.observeResetGrants("profile-b", ClaudeResetGrants{Fable: 1, FiveHour: 1})
+	pick("no weekly reset", running, "profile-a")
+
+	// Its week used up, the subscription waits for the claim.
+	selector.observeResetGrants("profile-b", ClaudeResetGrants{Weekly: 1})
+	selector.observeQuota("profile-b", backendWeeklyQuota{known: true, used: 1, resetsAt: later})
+	pick("used up", running, "profile-a")
+	if !selector.observePolledQuota("profile-b", backendWeeklyQuota{known: true, used: 0.3, resetsAt: later}, selector.quotaPollRevision("profile-b")) {
+		t.Fatal("the lower poll was not applied")
+	}
+
+	// Both have one: no move between them.
+	selector.observeResetGrants("profile-a", ClaudeResetGrants{Weekly: 1})
+	pick("both", running, "profile-a")
+
+	selector.observeResetGrants("profile-a", ClaudeResetGrants{})
+	pick("opaque", opaque, "profile-a")
+	pick("moved", running, "profile-b")
+	if out := logs.String(); strings.Count(out, "reason=banked_reset") != 1 {
+		t.Fatalf("want one move logged as banked_reset:\n%s", out)
+	}
+	// Claimed, and the other still resets first: it stays where it is.
+	selector.observeResetGrants("profile-b", ClaudeResetGrants{})
+	pick("claimed", running, "profile-b")
+}
+
+// The owner's own conversation stays on their subscription whatever another has banked; anyone else's leaves it.
+func TestAnOwnersConversationDoesNotLeaveForABankedReset(t *testing.T) {
+	const ownerID, otherID = "11111111-aaaa-4bbb-8ccc-000000000001", "11111111-aaaa-4bbb-8ccc-000000000002"
+	withRoutingAccountLabels(t, map[string]string{ownerID: "owner-a", otherID: "someone-else"})
+	selector, auths, _ := namedSelector(t)
+	selector.reserveFor = func(name string) ProfileReserve {
+		if name == "claude-primary" {
+			return ProfileReserve{Owner: "owner-a"}
+		}
+		return ProfileReserve{}
+	}
+	selector.observeResetGrants("profile-b", ClaudeResetGrants{Weekly: 1})
+	own, visiting := ownerRequest("own", ownerID), ownerRequest("visiting", otherID)
+	bindSession(selector, own, "profile-a")
+	bindSession(selector, visiting, "profile-a")
+	requireBackendSeriesPickWith(t, selector, own, auths, "profile-a")
+	requireBackendSeriesPickWith(t, selector, visiting, auths, "profile-b")
 }

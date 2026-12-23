@@ -240,10 +240,9 @@ reset times tie.
 
 **The poll is advisory; Anthropic decides.** The polled weekly figure (and the one in response
 headers) only orders the candidates: a subscription in its ok band before an unknown one, before
-one in its reserve band (90%), before one the poll calls exhausted (100%); within a band, one
-with a limit reset banked first (the poll's `cedar_ember` grants: one that clears the week, or for
-a Fable request one that clears Fable), since its allowance can be given back once used up, then
-the earliest reset. It never refuses a request and never moves a conversation. On 2026-10-11
+one in its reserve band (90%), before one the poll calls exhausted (100%); within a band, the
+earliest reset. It never refuses a request, and moves a conversation only for a banked reset (next
+paragraph). On 2026-10-11
 every profile polled at 100% and the pool refused every request itself, while a native Claude
 Code session on the same Anthropic account as one of those profiles kept being served. A
 subscription is taken out only by Anthropic's own answer to a real request: a credential-scoped
@@ -253,6 +252,14 @@ band or calls exhausted, the log says so once per profile per band
 (`Anthropic accepted a request on a subscription the usage poll calls exhausted`). The one exception
 is opt-in: a profile reserve (below) the owner configures, which takes a subscription out on the
 polled weekly figure (or always, at 100).
+
+**A subscription with a limit reset to claim is used up first.** While the usage poll finds a reset
+banked (its `cedar_ember` grants: one that clears the week, or for a Fable request one that clears
+Fable), the subscription comes before every one without, whatever its band, until the poll calls it
+exhausted; it then waits for the claim (`claw-master reset`, below) behind the rest. A self-contained
+conversation on a subscription with no reset to claim moves to it at its next request (switch reason
+`banked_reset`), which costs that conversation its prompt cache once; opaque state stays, and so does an
+owner's conversation on their own subscription. No list of profiles is kept for this.
 
 ### Holding part of a subscription out of the pool: `--profile-reserve-file`
 
@@ -312,10 +319,10 @@ self-contained conversation of the owner's on another subscription moves to it a
 the owner too, and the owner's requests then go to the rest of the pool. A request without a labelled
 account never counts as an owner's. `PROFILE=0 owner NAME` is owner preference with no reserve.
 
-**A banked weekly reset lifts every reserve.** While a usage poll of the last 15 minutes
+**A banked weekly reset lifts every reserve.** While a usage poll of the last 33 minutes
 found a weekly limit reset banked, its reserve of any kind (`N`, `last-resort`, `first-days D`) does not
 apply. The profile is in the pool under the ordinary rules, so as a profile with a reset to claim it is
-drawn before the others of its band. A banked reset is lost unless the week is used up and the reset is
+drawn before the others. A banked reset is lost unless the week is used up and the reset is
 claimed before it expires; claiming it gives the week back, and the reserve applies again. A Fable-only or
 five-hour reset does not lift a reserve, and owner preference is unchanged. An opaque conversation that
 started on the profile during the lift is refused once the reserve applies again, as after `first-days`. The log says `profile reserve
@@ -903,7 +910,7 @@ backs that discipline up by masking secret-shaped keys and values.
 
 | level | event |
 |---|---|
-| info | `inference account switched` (conversation moved: `from`, `to`, `reason` = `weekly_exhausted` (Anthropic rejected it and the poll agrees the week is used up), `rate_limited` (rejected for another limit), `reserved` (its profile reserve took it out), `last_resort` (it is past a last-resort reserve and a better subscription is usable), `owner` (a self-contained conversation of a subscription's owner moved to it), `rebalanced`, `subscriptions_exhausted`, `subscription_capacity_returned`) |
+| info | `inference account switched` (conversation moved: `from`, `to`, `reason` = `weekly_exhausted` (Anthropic rejected it and the poll agrees the week is used up), `rate_limited` (rejected for another limit), `reserved` (its profile reserve took it out), `last_resort` (it is past a last-resort reserve and a better subscription is usable), `owner` (a self-contained conversation of a subscription's owner moved to it), `banked_reset` (it moved to a subscription with a limit reset to claim), `rebalanced`, `subscriptions_exhausted`, `subscription_capacity_returned`) |
 | info | `profile rate limited` / `profile available again`; `quota band changed` (`ok` / `reserve` at 90% / `exhausted`: what the poll says, not a refusal); `Anthropic accepted a request on a subscription the usage poll calls exhausted` (or `reserve`), once per profile per band |
 | info | `profile reserves loaded` (`reserves` = each `profile=N`); `profile held in reserve: out of the pool` / `profile past its reserve: used only as a last resort` / `profile released from reserve: back in the pool` (`reserve_pct`, `threshold_pct`, `used_pct`), once per change; `last-resort profile used: every other subscription is out`, once per episode; the 5-minute `quota` line gains `reserve_pct`, `reserved` and `last_resort` for a profile with a reserve |
 | info | `login refreshed`, `login refresh adopted from another claw-master process`, `adopted a newer login after a 401` |

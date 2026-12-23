@@ -728,14 +728,15 @@ type backendSeriesCandidate struct {
 	lastResort bool
 	// owned: the request's own subscription (ownedByRequesterLocked), so before every other candidate
 	owned bool
-	// banked: it has a limit reset to claim (bankedResetLocked), so before the others of its band
-	banked bool
+	// drain: it has a limit reset to claim and allowance left (drainLocked), so before the others whatever the band
+	drain bool
 }
 
 // backendSeriesSelector picks the subscription for a request. The usage poll (and the weekly
-// figures in response headers) only ORDER the candidates: a subscription in its ok band before one in
-// its reserve band before one the poll calls exhausted, and within a band one with a limit reset banked,
-// then the one whose weekly allocation resets first. The poll never refuses a request and never moves a conversation: Anthropic
+// figures in response headers) only ORDER the candidates: one with a limit reset banked and allowance left
+// (drainLocked), then a subscription in its ok band before one in its reserve band before one the poll
+// calls exhausted, and within a band the one whose weekly allocation resets first. The poll never refuses a
+// request, and moves a conversation only onto a subscription to drain: Anthropic
 // served at a polled weekly 100% (2026-10-11, the same account native and through the pool), so the
 // figure is advisory and the enforcement point is Anthropic's answer to a real request. Only that
 // answer takes a subscription out: a 429 carrying anthropic-ratelimit-unified-status: rejected
@@ -952,6 +953,13 @@ func (s *backendSeriesSelector) pick(ctx context.Context, provider, model string
 				// better-ranked one is usable; opaque state stays while the subscription can serve it.
 				if switchable && s.lastResortLocked(boundID) {
 					if next := s.preferredUsableAuthLocked(ctx, availabilityModel, opts, auths, boundID); next != nil && !s.lastResortLocked(next.ID) {
+						return s.bindSessionLocked(ctx, sessionID, next)
+					}
+				}
+				// A self-contained request leaves a subscription with no limit reset to claim for one to drain
+				// (switch reason "banked_reset"), except its owner's from their own.
+				if switchable && !s.drainLocked(boundID, fable) && !s.ownedByRequesterLocked(boundID) {
+					if next := s.preferredUsableAuthLocked(ctx, availabilityModel, opts, auths, boundID); next != nil && s.drainLocked(next.ID, fable) {
 						return s.bindSessionLocked(ctx, sessionID, next)
 					}
 				}
@@ -1261,10 +1269,10 @@ func (s *backendSeriesSelector) preferredAuthWithAvailabilityLocked(auths []*cor
 }
 
 // rankedCandidatesLocked is every configured subscription that Anthropic has not rejected (no real 429
-// in force) and no profile reserve holds out, best first. The poll orders them and excludes none: ok
-// band, then unknown, then reserve, then what the poll calls exhausted; within a band, one with a limit reset banked
-// first (bankedResetLocked: used up, it can be reset, so its allowance is the one to spend), then the earliest
-// weekly reset, then the configured order. A subscription past its last-resort reserve comes after every other one. The request's
+// in force) and no profile reserve holds out, best first. The poll orders them and excludes none: one with
+// a limit reset banked and allowance left (drainLocked: used up, it can be reset, so its allowance is the
+// one to spend, to the end), then ok band, then unknown, then reserve, then what the poll calls exhausted;
+// within a band, the earliest weekly reset, then the configured order. A subscription past its last-resort reserve comes after every other one. The request's
 // own subscription (its reserve names the request's account as owner) comes before every other one. For a Fable request, a subscription Anthropic refused Fable is left out too, and the
 // Fable allowance ranks alongside the week: the worse of the two bands first, then the Fable band.
 func (s *backendSeriesSelector) rankedCandidatesLocked(auths []*coreauth.Auth, excludedAuthID string, availableOnly, fable bool) []backendSeriesCandidate {
@@ -1277,7 +1285,7 @@ func (s *backendSeriesSelector) rankedCandidatesLocked(auths []*coreauth.Auth, e
 			continue
 		}
 		candidate := backendSeriesCandidate{auth: &coreauth.Auth{ID: authID, Provider: s.provider}, quota: s.currentQuotaLocked(authID), order: order,
-			lastResort: s.lastResortLocked(authID), owned: s.ownedByRequesterLocked(authID), banked: s.bankedResetLocked(authID, fable)}
+			lastResort: s.lastResortLocked(authID), owned: s.ownedByRequesterLocked(authID), drain: s.drainLocked(authID, fable)}
 		if fable {
 			candidate.fableBand = s.fableBandRankLocked(authID)
 		}
@@ -1290,6 +1298,9 @@ func (s *backendSeriesSelector) rankedCandidatesLocked(auths []*coreauth.Auth, e
 		if ranked[i].lastResort != ranked[j].lastResort {
 			return ranked[j].lastResort
 		}
+		if ranked[i].drain != ranked[j].drain {
+			return ranked[i].drain
+		}
 		bi, bj := backendQuotaBandRank(ranked[i].quota), backendQuotaBandRank(ranked[j].quota)
 		if fable {
 			if wi, wj := max(bi, ranked[i].fableBand), max(bj, ranked[j].fableBand); wi != wj {
@@ -1301,9 +1312,6 @@ func (s *backendSeriesSelector) rankedCandidatesLocked(auths []*coreauth.Auth, e
 		}
 		if bi != bj {
 			return bi < bj
-		}
-		if ranked[i].banked != ranked[j].banked {
-			return ranked[i].banked
 		}
 		return backendQuotaBefore(ranked[i], ranked[j])
 	})
@@ -1323,6 +1331,18 @@ func (s *backendSeriesSelector) bankedResetLocked(authID string, fable bool) boo
 	return polled.grants.Weekly > 0 || fable && polled.grants.Fable > 0
 }
 
+// drainLocked is whether the subscription is one to use up now: it has a limit reset banked for this request
+// (bankedResetLocked) and the poll does not call its week, or for a Fable request its Fable allowance,
+// exhausted. Used up, it waits for the claim behind the rest.
+func (s *backendSeriesSelector) drainLocked(authID string, fable bool) bool {
+	return s.bankedResetLocked(authID, fable) &&
+		quotaBand(s.currentQuotaLocked(authID)) != "exhausted" &&
+		(!fable || s.fableBandRankLocked(authID) < backendExhaustedBandRank)
+}
+
+// backendExhaustedBandRank is the rank of a band the poll calls exhausted.
+const backendExhaustedBandRank = 3
+
 // backendQuotaBandRank: lower is preferred. Unknown sits after ok (a measured allowance beats a guess)
 // and before reserve, as it always has.
 func backendQuotaBandRank(q backendWeeklyQuota) int {
@@ -1334,7 +1354,7 @@ func backendQuotaBandRank(q backendWeeklyQuota) int {
 	case "reserve":
 		return 2
 	}
-	return 3
+	return backendExhaustedBandRank
 }
 
 func backendQuotaBefore(a, b backendSeriesCandidate) bool {

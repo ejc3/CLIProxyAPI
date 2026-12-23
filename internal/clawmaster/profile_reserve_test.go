@@ -840,7 +840,7 @@ func TestRoutingReadsTheAccountLabelsWithoutTelemetry(t *testing.T) {
 
 // A weekly limit reset banked lifts every kind of reserve (full, first-days, last resort) until it is claimed:
 // the reset is lost unless the week is used up and the reset claimed before it expires. A Fable-only or
-// five-hour reset, or a poll older than resetGrantsMaxAge, does not lift it.
+// five-hour reset, or a poll older than resetGrantsLiftMaxAge, does not lift it.
 func TestAReserveIsLiftedWhileAWeeklyResetIsBanked(t *testing.T) {
 	for _, reserve := range []ProfileReserve{{Percent: 100}, {Percent: 80}, {Percent: 100, FirstDays: 5}, {Percent: 100, LastResort: true}} {
 		logs := captureLogs(t, "info")
@@ -871,7 +871,7 @@ func TestAReserveIsLiftedWhileAWeeklyResetIsBanked(t *testing.T) {
 		bound := plainRequest(fmt.Sprintf("%+v-bound", reserve))
 		bindSession(selector, bound, "profile-a")
 		requireBackendSeriesPickWith(t, selector, bound, auths, "profile-a")
-		clock = clock.Add(resetGrantsMaxAge)
+		clock = clock.Add(resetGrantsLiftMaxAge) // a longest pause after a 429 fits
 		step("old-poll", "profile-a")
 		clock = clock.Add(time.Minute)
 		step("stale-poll", "profile-b")
