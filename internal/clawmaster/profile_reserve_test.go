@@ -840,9 +840,9 @@ func TestRoutingReadsTheAccountLabelsWithoutTelemetry(t *testing.T) {
 
 // A weekly limit reset banked lifts every kind of reserve (full, first-days, last resort) until it is claimed:
 // the reset is lost unless the week is used up and the reset claimed before it expires. A Fable-only or
-// five-hour reset, or a poll over an hour old, does not lift it.
+// five-hour reset, or a poll older than resetGrantsMaxAge, does not lift it.
 func TestAReserveIsLiftedWhileAWeeklyResetIsBanked(t *testing.T) {
-	for _, reserve := range []ProfileReserve{{Percent: 100}, {Percent: 100, FirstDays: 5}, {Percent: 100, LastResort: true}} {
+	for _, reserve := range []ProfileReserve{{Percent: 100}, {Percent: 80}, {Percent: 100, FirstDays: 5}, {Percent: 100, LastResort: true}} {
 		logs := captureLogs(t, "info")
 		selector, auths, reset := namedSelector(t)
 		selector.reserveFor = func(name string) ProfileReserve {
@@ -867,15 +867,25 @@ func TestAReserveIsLiftedWhileAWeeklyResetIsBanked(t *testing.T) {
 		if out := logs.String(); !strings.Contains(out, "profile reserve lifted: a weekly limit reset is banked") {
 			t.Fatalf("%+v: the lift was not logged:\n%s", reserve, out)
 		}
-		// A conversation bound to the other one stays there (nothing moves it), and one bound here stays.
+		// A conversation bound to the lifted subscription stays on it.
 		bound := plainRequest(fmt.Sprintf("%+v-bound", reserve))
 		bindSession(selector, bound, "profile-a")
 		requireBackendSeriesPickWith(t, selector, bound, auths, "profile-a")
-		clock = clock.Add(resetGrantsRankMaxAge + time.Minute)
+		clock = clock.Add(resetGrantsMaxAge)
+		step("old-poll", "profile-a")
+		clock = clock.Add(time.Minute)
 		step("stale-poll", "profile-b")
 		selector.observeResetGrants("profile-a", ClaudeResetGrants{Weekly: 1})
 		step("polled-again", "profile-a")
 		selector.observeResetGrants("profile-a", ClaudeResetGrants{})
 		step("claimed", "profile-b")
+		entered := "profile held in reserve: out of the pool"
+		if reserve.LastResort {
+			entered = "profile past its reserve: used only as a last resort"
+		}
+		// Before the first poll, after the stale one, and after the claim.
+		if got := strings.Count(logs.String(), entered); got != 3 {
+			t.Fatalf("%+v: the reserve was logged as applying %d times, want 3:\n%s", reserve, got, logs.String())
+		}
 	}
 }
