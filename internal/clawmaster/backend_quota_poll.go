@@ -152,6 +152,12 @@ func (s *backendSeriesSelector) observeFiveHourLimit(authID string, limited bool
 // poll intervals, so a failing poll, or one answered without the grants, cannot keep an old count.
 const resetGrantsMaxAge = 15 * time.Minute
 
+// resetGrantsLiftMaxAge is how long a banked-reset count keeps a profile reserve lifted
+// (weeklyResetBankedLocked): the dashboard's limit plus one longest poll pause after a 429, so that pause does
+// not put the reserve back for a few minutes, and well under the ranking's limit, so failing polls after a
+// claim do not give the pool the week the claim gave back.
+const resetGrantsLiftMaxAge = resetGrantsMaxAge + backendQuotaPollMaxBackoff + backendQuotaPollInterval
+
 // resetGrantsRankMaxAge is how long a banked-reset count still orders the subscriptions (bankedResetLocked):
 // several of the longest poll pauses after a 429 (backendQuotaPollMaxBackoff).
 const resetGrantsRankMaxAge = time.Hour

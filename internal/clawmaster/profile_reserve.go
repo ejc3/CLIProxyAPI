@@ -281,7 +281,7 @@ func (s *backendSeriesSelector) profileReserveLocked(authID string) ProfileReser
 // reserve of 100, else once the weekly usage the poll and response headers report reaches (100 - N)% of
 // the allowance. An unknown weekly figure is not past it (the poll stays advisory otherwise), and the
 // week's reset (currentQuotaLocked starts a new week at 0) brings it back. A first-days reserve is never
-// past after its days (reserveDaysEndLocked), nor while a usage poll up to resetGrantsMaxAge old found a
+// past after its days (reserveDaysEndLocked), nor while a usage poll up to resetGrantsLiftMaxAge old found a
 // weekly limit reset banked (weeklyResetBankedLocked): that reset is lost unless the week is used up and the reset claimed before
 // it expires, so the pool drains the subscription first and the claim gives its owner the week back. A
 // change is logged once.
@@ -306,11 +306,11 @@ func (s *backendSeriesSelector) pastReserveLocked(authID string) (ProfileReserve
 }
 
 // weeklyResetBankedLocked is whether the subscription has a weekly limit reset to claim, by a poll recent
-// enough to give the pool a week its reserve keeps: the dashboard's limit, tighter than the ranking's
+// enough to give the pool a week its reserve keeps: resetGrantsLiftMaxAge, tighter than the ranking's
 // (bankedResetLocked), so a claim the failing polls have not shown yet does not keep the reserve lifted.
 func (s *backendSeriesSelector) weeklyResetBankedLocked(authID string) bool {
 	polled, known := s.resetGrants[authID]
-	return known && polled.grants.Weekly > 0 && s.nowOrReal().Sub(polled.at) <= resetGrantsMaxAge
+	return known && polled.grants.Weekly > 0 && s.nowOrReal().Sub(polled.at) <= resetGrantsLiftMaxAge
 }
 
 // reserveDaysEndLocked is when a first-days reserve stops applying in the current week: D days after the

@@ -94,6 +94,11 @@ func (s *backendSeriesSelector) bindSessionOriginLocked(ctx context.Context, ses
 	return auth, nil
 }
 
+// originKnownLocked is whether binding to the subscription needs no identity lookup (prepareIdentity).
+func (s *backendSeriesSelector) originKnownLocked(auth *coreauth.Auth) bool {
+	return s.routes == nil || s.prepareIdentity == nil || s.routes.origin(auth) != ""
+}
+
 func (s *backendSeriesSelector) parentOriginChangedLocked(sessionID string) (bool, error) {
 	if s.routes == nil {
 		return false, nil
